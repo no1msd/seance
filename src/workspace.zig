@@ -405,8 +405,16 @@ pub const Workspace = struct {
         return ws;
     }
 
-    /// Add a new column at the end of the strip with one pane group.
+    /// Add a new column after the focused column with one pane group.
     pub fn addColumn(self: *Workspace, cwd: ?[*:0]const u8) !*PaneGroup {
+        const insert_idx = @min(self.focused_column + 1, self.columns.items.len);
+        return self.addColumnAt(insert_idx, cwd);
+    }
+
+    /// Add a new column at an exact index in the raw column array (closing
+    /// columns included). Undo-close uses this to put a revived column back
+    /// between its surviving neighbors instead of next to the focused column.
+    pub fn addColumnAt(self: *Workspace, insert_at: usize, cwd: ?[*:0]const u8) !*PaneGroup {
         const grp = try PaneGroup.create(self.alloc, cwd, self.id);
         errdefer grp.destroy();
 
@@ -433,7 +441,7 @@ pub const Workspace = struct {
         col.layout_mode = .stacked;
         col.stacked_anim = 1.0;
 
-        const insert_idx = @min(self.focused_column + 1, self.columns.items.len);
+        const insert_idx = @min(insert_at, self.columns.items.len);
         try self.columns.insert(self.alloc, insert_idx, col);
         self.focused_column = insert_idx;
         self.panToFocusedColumn();
@@ -456,6 +464,22 @@ pub const Workspace = struct {
 
         self.applyLayout();
         return grp;
+    }
+
+    /// Add a new column at a position in the live (non-closing) strip.
+    /// `live_index == liveColumnCount()` appends; larger values clamp.
+    pub fn addColumnAtLiveIndex(self: *Workspace, live_index: usize, cwd: ?[*:0]const u8) !*PaneGroup {
+        return self.addColumnAt(self.rawIndexForLive(live_index), cwd);
+    }
+
+    fn rawIndexForLive(self: *const Workspace, live_index: usize) usize {
+        var live: usize = 0;
+        for (self.columns.items, 0..) |col, i| {
+            if (col.closing) continue;
+            if (live == live_index) return i;
+            live += 1;
+        }
+        return self.columns.items.len;
     }
 
     /// Position all pane group widgets according to column layout and camera.

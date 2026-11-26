@@ -30,6 +30,7 @@ const Workspace = @import("workspace.zig").Workspace;
 const WindowState = @import("window.zig").WindowState;
 const PaneGroup = @import("pane_group.zig").PaneGroup;
 const Column = @import("column.zig").Column;
+const layout_restore = @import("layout_restore.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -82,7 +83,9 @@ pub const Entry = struct {
     /// Owned, space-separated pane UUIDs of the terminals in this item.
     sessions: []u8,
     /// Owned revive snapshot: full window object (window), full workspace
-    /// object (tab), or {"col_width":..,"col_layout_mode":..,"panels":[..]}.
+    /// object (tab), or a pane object with its column layout anchors
+    /// (`col_width`, `col_layout_mode`, `layout`, `col_index`,
+    /// `panel_index`, `panels`).
     json: []u8,
 };
 
@@ -567,41 +570,54 @@ fn revivePane(wm: anytype, e: *const Entry, val: std.json.Value) bool {
     const col_width = jsonFloat(obj, "col_width") orelse 0;
     const col_tabbed = std.mem.eql(u8, jsonStr(obj, "col_layout_mode") orelse "", "tabbed");
 
-    // Recorded column index → the e.index-th live column.
-    var col: ?*Column = null;
-    var col_idx: usize = 0;
-    var live: usize = 0;
-    for (ws.columns.items, 0..) |*candidate, ci| {
-        if (candidate.closing) continue;
-        if (live == e.index) {
-            col = candidate;
-            col_idx = ci;
-            break;
-        }
-        live += 1;
-    }
+    // Prefer the recorded workspace layout (ordered pane UUIDs per column).
+    // It tells us whether the whole column vanished or just one of its
+    // panels — and, if it vanished, which surviving columns bracket it.
+    var arena = std.heap.ArenaAllocator.init(allocator());
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const placement = resolvePanePlacement(aa, ws, obj, e.index) orelse legacyPlacement(ws, e.index);
 
     var grp: *PaneGroup = undefined;
     var new_col = false;
-    if (col) |existing| {
-        if (existing.groups.items.len == 0) return false;
-        grp = existing.groups.items[0];
-    } else {
-        // The whole column went away with the pane — re-split.
-        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const cwd_z: ?[*:0]const u8 = firstPanelCwd(&cwd_buf, panels[0]);
-        grp = ws.addColumn(cwd_z) catch {
-            std.log.warn("close_history: revivePane: addColumn failed", .{});
-            return false;
-        };
-        new_col = true;
-        col_idx = liveColumnIndexOf(ws, grp);
+    var insert_panel: ?usize = null;
+    switch (placement) {
+        .existing_column => |p| {
+            const existing = liveColumnAt(ws, p.column) orelse {
+                std.log.warn("close_history: revivePane: column disappeared", .{});
+                return false;
+            };
+            if (existing.groups.items.len == 0) return false;
+            grp = existing.groups.items[0];
+            insert_panel = p.panel;
+        },
+        .new_column => |index| {
+            // The whole column went away — re-split it at its old place.
+            var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const cwd_z: ?[*:0]const u8 = firstPanelCwd(&cwd_buf, panels[0]);
+            grp = ws.addColumnAtLiveIndex(index, cwd_z) catch {
+                std.log.warn("close_history: revivePane: addColumn failed", .{});
+                return false;
+            };
+            new_col = true;
+        },
     }
 
     var revived: usize = 0;
+    var last_revived: usize = 0;
+    var slot: usize = insert_panel orelse 0;
     for (panels, 0..) |pv, pi| {
-        if (session_mod.reviveTerminalPanel(grp, pv, new_col and pi == 0) != null) {
-            revived += 1;
+        if (session_mod.reviveTerminalPanel(grp, pv, new_col and pi == 0) == null) continue;
+        revived += 1;
+        if (!new_col) {
+            const last = grp.panels.items.len - 1;
+            const target = @min(slot, last);
+            if (last != target) grp.reorderPanel(last, target);
+            last_revived = target;
+            slot = target + 1;
+        } else {
+            last_revived = grp.panels.items.len - 1;
         }
     }
     if (revived == 0) {
@@ -630,9 +646,10 @@ fn revivePane(wm: anytype, e: *const Entry, val: std.json.Value) bool {
         }
     }
 
+    const col_idx = liveColumnIndexOf(ws, grp);
     ws.focused_column = @min(col_idx, ws.columns.items.len - 1);
     ws.applyLayout();
-    grp.switchToPanel(grp.panels.items.len - 1);
+    grp.switchToPanel(@min(last_revived, grp.panels.items.len - 1));
     grp.focus();
 
     if (target_ws_idx != state.active_workspace and target_ws_idx < state.workspaces.items.len) {
@@ -652,6 +669,97 @@ fn liveColumnIndexOf(ws: *Workspace, grp: *PaneGroup) usize {
     }
     if (ws.columns.items.len == 0) return 0;
     return ws.columns.items.len - 1;
+}
+
+fn liveColumnAt(ws: *Workspace, live_index: usize) ?*Column {
+    var live: usize = 0;
+    for (ws.columns.items) |*col| {
+        if (col.closing) continue;
+        if (live == live_index) return col;
+        live += 1;
+    }
+    return null;
+}
+
+/// Build the recorded (close-time) and live layouts and resolve where the
+/// revived panel(s) belong. Returns null for old history entries that don't
+/// carry a `layout` anchor list; the caller then uses the legacy index.
+fn resolvePanePlacement(
+    aa: Allocator,
+    ws: *Workspace,
+    obj: std.json.ObjectMap,
+    fallback_col: usize,
+) ?layout_restore.Placement {
+    const layout_val = obj.get("layout") orelse return null;
+    const layout = switch (layout_val) {
+        .array => |a| a,
+        else => return null,
+    };
+    if (layout.items.len == 0) return null;
+
+    const recorded = aa.alloc(layout_restore.Column, layout.items.len) catch return null;
+    for (layout.items, 0..) |col_val, ci| {
+        const ids_val = switch (col_val) {
+            .array => |a| a,
+            else => return null,
+        };
+        const ids = aa.alloc([]const u8, ids_val.items.len) catch return null;
+        for (ids_val.items, 0..) |id_val, ii| {
+            ids[ii] = switch (id_val) {
+                .string => |s| s,
+                else => return null,
+            };
+        }
+        recorded[ci] = .{ .ids = ids };
+    }
+
+    var live: std.ArrayList(layout_restore.Column) = .empty;
+    for (ws.columns.items) |*col| {
+        if (col.closing) continue;
+        var ids: std.ArrayList([]const u8) = .empty;
+        for (col.groups.items) |grp| {
+            for (grp.panels.items) |panel| {
+                const pane = panel.asTerminal() orelse continue;
+                if (pane.pane_uuid[0] == 0) continue;
+                ids.append(aa, pane.pane_uuid[0..]) catch return null;
+            }
+        }
+        live.append(aa, .{ .ids = ids.toOwnedSlice(aa) catch return null }) catch return null;
+    }
+
+    var closed_col = fallback_col;
+    if (jsonInt(obj, "col_index")) |v| {
+        if (v >= 0) closed_col = @intCast(v);
+    }
+    if (closed_col >= recorded.len) closed_col = recorded.len - 1;
+
+    var closed_panel: usize = 0;
+    if (jsonInt(obj, "panel_index")) |v| {
+        if (v >= 0) closed_panel = @intCast(v);
+    }
+    if (closed_panel >= recorded[closed_col].ids.len) {
+        closed_panel = if (recorded[closed_col].ids.len > 0) recorded[closed_col].ids.len - 1 else 0;
+    }
+
+    return layout_restore.resolve(.{
+        .columns = recorded,
+        .closed_col = closed_col,
+        .closed_panel = closed_panel,
+    }, live.items);
+}
+
+fn legacyPlacement(ws: *Workspace, fallback_col: usize) layout_restore.Placement {
+    var live_count: usize = 0;
+    for (ws.columns.items) |col| {
+        if (!col.closing) live_count += 1;
+    }
+    if (fallback_col < live_count) {
+        if (liveColumnAt(ws, fallback_col)) |col| {
+            const panel = if (col.groups.items.len > 0) col.groups.items[0].panels.items.len else 0;
+            return .{ .existing_column = .{ .column = fallback_col, .panel = panel } };
+        }
+    }
+    return .{ .new_column = @min(fallback_col, live_count) };
 }
 
 fn firstPanelCwd(buf: *[std.fs.max_path_bytes]u8, panel_val: std.json.Value) ?[*:0]const u8 {

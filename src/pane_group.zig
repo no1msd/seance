@@ -639,7 +639,7 @@ fn zmxPanelsClosed(self: *PaneGroup, doomed: []const Panel) void {
     const session_mod = @import("session.zig");
     var json: ?[]u8 = null;
     if (!Window.WindowState.zmxKillMode()) {
-        json = session_mod.captureColumnSnapshot(state.alloc, col_width, col_tabbed, doomed);
+        json = session_mod.captureColumnSnapshot(state.alloc, ws, col_width, col_tabbed, doomed);
     }
     const uuids = blk: {
         var first = true;

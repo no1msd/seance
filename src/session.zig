@@ -100,9 +100,13 @@ pub fn captureWorkspaceJson(alloc: Allocator, ws: *Workspace) ?[]u8 {
 }
 
 /// Close-history snapshot for a batch of doomed terminal panels plus the
-/// column they lived in: `{"col_width":..,"col_layout_mode":..,"panels":[..]}`.
-/// Pass `col_width` <= 0 when the column context is unknown.
-pub fn captureColumnSnapshot(alloc: Allocator, col_width: f64, col_tabbed: bool, doomed: []const Panel) ?[]u8 {
+/// layout context they lived in:
+/// `{"col_width":..,"col_layout_mode":..,"layout":[[uuid,..],..],
+///   "col_index":N,"panel_index":M,"panels":[..]}`.
+/// `layout` is the whole workspace's ordered pane UUIDs per column, the
+/// anchor undo uses to put the panel/column back where it was. Pass
+/// `col_width` <= 0 when the column context is unknown.
+pub fn captureColumnSnapshot(alloc: Allocator, ws: *Workspace, col_width: f64, col_tabbed: bool, doomed: []const Panel) ?[]u8 {
     var output: std.Io.Writer.Allocating = .init(alloc);
     defer output.deinit();
     const w = &output.writer;
@@ -111,6 +115,11 @@ pub fn captureColumnSnapshot(alloc: Allocator, col_width: f64, col_tabbed: bool,
     if (col_width > 0) {
         writeKvStr(w, "col_layout_mode", if (col_tabbed) "tabbed" else "stacked", false) catch return null;
     }
+
+    const pos = doomedPosition(ws, doomed);
+    writeLayoutAnchors(w, ws) catch return null;
+    w.print(",\"col_index\":{d},\"panel_index\":{d}", .{ pos.col_index, pos.panel_index }) catch return null;
+
     w.writeAll(",\"panels\":[") catch return null;
     var first = true;
     for (doomed) |panel| {
@@ -122,6 +131,58 @@ pub fn captureColumnSnapshot(alloc: Allocator, col_width: f64, col_tabbed: bool,
     }
     w.writeAll("]}") catch return null;
     return output.toOwnedSlice() catch null;
+}
+
+fn writeLayoutAnchors(w: anytype, ws: *Workspace) !void {
+    try w.writeAll(",\"layout\":[");
+    var first_col = true;
+    for (ws.columns.items) |*col| {
+        if (col.closing) continue;
+        if (!first_col) try w.writeByte(',');
+        first_col = false;
+        try w.writeByte('[');
+        var first_id = true;
+        for (col.groups.items) |grp| {
+            for (grp.panels.items) |panel| {
+                const pane = panel.asTerminal() orelse continue;
+                if (pane.pane_uuid[0] == 0) continue;
+                if (!first_id) try w.writeByte(',');
+                first_id = false;
+                try w.writeByte('"');
+                try w.writeAll(pane.pane_uuid[0..]);
+                try w.writeByte('"');
+            }
+        }
+        try w.writeByte(']');
+    }
+    try w.writeByte(']');
+}
+
+const DoomedPosition = struct { col_index: usize = 0, panel_index: usize = 0 };
+
+/// Locate the first doomed panel in the live workspace layout. Batches are
+/// always confined to one column by the close paths; the first match gives
+/// the column and the insertion slot around which the batch is restored.
+fn doomedPosition(ws: *Workspace, doomed: []const Panel) DoomedPosition {
+    var live_col: usize = 0;
+    for (ws.columns.items) |*col| {
+        if (col.closing) continue;
+        var panel_index: usize = 0;
+        for (col.groups.items) |grp| {
+            for (grp.panels.items) |panel| {
+                const pane = panel.asTerminal() orelse continue;
+                for (doomed) |d| {
+                    const dp = d.asTerminal() orelse continue;
+                    if (dp.id == pane.id) {
+                        return .{ .col_index = live_col, .panel_index = panel_index };
+                    }
+                }
+                panel_index += 1;
+            }
+        }
+        live_col += 1;
+    }
+    return .{};
 }
 
 fn writeWindowJson(w: anytype, state: anytype, include_scrollback: bool) !void {

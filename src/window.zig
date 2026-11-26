@@ -438,7 +438,7 @@ pub const WindowState = struct {
             if (grp) |g| {
                 if (g.getActivePanel()) |p| {
                     const doomed = [1]Panel{p};
-                    panel_json = session_mod.captureColumnSnapshot(self.alloc, ctx.col_width, ctx.col_tabbed, &doomed);
+                    panel_json = session_mod.captureColumnSnapshot(self.alloc, ws, ctx.col_width, ctx.col_tabbed, &doomed);
                 }
             }
         }
@@ -687,7 +687,7 @@ pub const WindowState = struct {
             if (active_panel) |p| {
                 ctx = PaneCtx.forGroup(ws, fg);
                 const doomed = [1]Panel{p};
-                panel_json = session_mod.captureColumnSnapshot(self.alloc, ctx.col_width, ctx.col_tabbed, &doomed);
+                panel_json = session_mod.captureColumnSnapshot(self.alloc, ws, ctx.col_width, ctx.col_tabbed, &doomed);
             }
         }
         var pre_buf: WsPre = .{};
@@ -774,7 +774,7 @@ pub const WindowState = struct {
                 if (doomed_panel) |p| {
                     ctx = PaneCtx.forGroup(ws, grp);
                     const doomed = [1]Panel{p};
-                    panel_json = session_mod.captureColumnSnapshot(self.alloc, ctx.col_width, ctx.col_tabbed, &doomed);
+                    panel_json = session_mod.captureColumnSnapshot(self.alloc, ws, ctx.col_width, ctx.col_tabbed, &doomed);
                 }
             }
             var pre_buf: WsPre = .{};
