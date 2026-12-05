@@ -13,7 +13,6 @@ inline fn asWidget(ptr: anytype) *c.GtkWidget {
     return @ptrCast(@alignCast(ptr));
 }
 
-
 pub const PaneGroup = struct {
     pub const FindPanelResult = struct { panel: Panel, index: usize };
 
@@ -323,29 +322,12 @@ pub const PaneGroup = struct {
         // Suppress signals during reparenting.
         self.programmatic_close = true;
 
-        // Ref all panel widgets before removing them from AdwTabView.
+        // Ref all panel widgets so they survive page disposal below.
         for (self.panels.items) |panel| {
             _ = c.g_object_ref(@ptrCast(panel.getWidget()));
         }
 
-        // Directly unparent each panel widget from the AdwTabView's internal
-        // container rather than using adw_tab_view_close_page (which can
-        // leave the widget parented in an internal container and schedule
-        // deferred cleanup on repeated enter/exit cycles).
-        // Unparenting directly is safe because we hold an extra ref.
-        for (self.panels.items) |panel| {
-            const w = panel.getWidget();
-            if (c.gtk_widget_get_parent(w) != null) {
-                c.gtk_widget_unparent(w);
-            }
-        }
-
-        // Close the now-stale (childless) pages immediately.  Widgets are
-        // parentless at this point, so page dispose's gtk_widget_unparent
-        // is a no-op.  Without this, the AdwTabView retains pages whose
-        // dispose will later unparent widgets that have since been moved
-        // to GtkFixed (e.g. after an expel moves a panel to another group
-        // and the source column is destroyed, finalizing this tab_view).
+        // Close every page before moving the panel widgets.
         var stale_n = c.adw_tab_view_get_n_pages(self.tab_view);
         while (stale_n > 0) {
             const page = c.adw_tab_view_get_nth_page(self.tab_view, 0);
@@ -362,6 +344,17 @@ pub const PaneGroup = struct {
         const n_f: f64 = @floatFromInt(self.panels.items.len);
         for (self.panels.items, 0..) |panel, i| {
             const w = panel.getWidget();
+            // A page that outlives close_page (AdwTabView may keep it via the
+            // tab bar) still has an AdwBin retaining this widget as its raw
+            // child.  Clear it through the bin API, otherwise the bin's later
+            // dispose would unparent the panel from GtkFixed.
+            if (c.gtk_widget_get_parent(w)) |parent| {
+                if (c.g_type_check_instance_is_a(@ptrCast(parent), c.adw_bin_get_type()) != 0) {
+                    c.adw_bin_set_child(@ptrCast(@alignCast(parent)), null);
+                } else {
+                    c.gtk_widget_unparent(w);
+                }
+            }
             c.gtk_fixed_put(@ptrCast(fixed), w, 0, 0);
             _ = c.g_object_unref(@ptrCast(w));
             if (panel.asTerminal()) |pane| {
@@ -405,9 +398,7 @@ pub const PaneGroup = struct {
         // Suppress signals while cleaning up stale pages and re-adding panels.
         self.programmatic_close = true;
 
-        // Clean up stale (childless) pages left by enterStackedMode.
-        // enterStackedMode unparents widgets directly without close_page,
-        // so the tab_view may still have page objects with no children.
+        // Clean up any pages that outlived enterStackedMode.
         var stale_n = c.adw_tab_view_get_n_pages(self.tab_view);
         while (stale_n > 0) {
             const page = c.adw_tab_view_get_nth_page(self.tab_view, 0);
@@ -474,8 +465,18 @@ pub const PaneGroup = struct {
     pub fn closeOtherPanels(self: *PaneGroup, keep_index: usize) void {
         if (keep_index >= self.panels.items.len) return;
         if (self.in_stacked_mode) {
-            // Remove panels manually in reverse order
+            // Stacked-mode removal fires no AdwTabView signal: capture the
+            // doomed panels' zmx state in ONE close-history entry first,
+            // then remove them in reverse index order.
+            var doomed: std.ArrayList(Panel) = .empty;
+            defer doomed.deinit(self.alloc);
             var i = self.panels.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (i != keep_index) doomed.append(self.alloc, self.panels.items[i]) catch {};
+            }
+            zmxPanelsClosed(self, doomed.items);
+            i = self.panels.items.len;
             while (i > 0) {
                 i -= 1;
                 if (i != keep_index) {
@@ -493,6 +494,13 @@ pub const PaneGroup = struct {
     pub fn closePanelsToRight(self: *PaneGroup, from_index: usize) void {
         if (from_index >= self.panels.items.len) return;
         if (self.in_stacked_mode) {
+            var doomed: std.ArrayList(Panel) = .empty;
+            defer doomed.deinit(self.alloc);
+            var j: usize = from_index + 1;
+            while (j < self.panels.items.len) : (j += 1) {
+                doomed.append(self.alloc, self.panels.items[j]) catch {};
+            }
+            zmxPanelsClosed(self, doomed.items);
             var i = self.panels.items.len;
             while (i > from_index + 1) {
                 i -= 1;
@@ -582,6 +590,78 @@ fn panelTitle(panel: Panel) []const u8 {
 
 // ── AdwTabView signal handlers ─────────────────────────────────────
 
+/// Close-path zmx cleanup for panels removed by an explicit close that
+/// does NOT route through WindowState.closePaneById / closeWorkspaceCap
+/// (stacked-mode removal loops, user-initiated page detach via the ×
+/// button / context menu). Captures the doomed panels' session UUIDs and
+/// revive snapshot while they are still alive, then funnels everything
+/// through the WindowState chokepoint: kill mode destroys the sessions,
+/// the default keeps them and records one close-history entry per batch
+/// (one undo restores all panels of this action).
+fn zmxPanelsClosed(self: *PaneGroup, doomed: []const Panel) void {
+    const Window = @import("window.zig");
+    const Workspace = @import("workspace.zig").Workspace;
+    const uuid = @import("uuid.zig");
+    const cfg = @import("config.zig").get();
+    if (!cfg.zmx_attach) return;
+    const wm = Window.window_manager orelse return;
+    const state = wm.findByWorkspaceId(self.workspace_id) orelse return;
+
+    var ws_found: ?*Workspace = null;
+    for (state.workspaces.items) |ws| {
+        if (ws.id == self.workspace_id) ws_found = ws;
+    }
+    const ws = ws_found orelse return;
+
+    // Column context (live index + width + mode) for the undo placement.
+    var col_index: usize = 0;
+    var col_width: f64 = 0;
+    var col_tabbed = false;
+    var live: usize = 0;
+    for (ws.columns.items) |*col| {
+        if (col.closing) continue;
+        var hit = false;
+        for (col.groups.items) |g| {
+            if (g.id == self.id) hit = true;
+        }
+        if (hit) {
+            col_index = live;
+            col_width = col.target_width;
+            col_tabbed = col.layout_mode == .tabbed;
+            break;
+        }
+        live += 1;
+    }
+
+    // UUIDs (space-separated) + snapshot, copied out before teardown.
+    var uuid_buf: [4096]u8 = undefined;
+    var pos: usize = 0;
+    const session_mod = @import("session.zig");
+    var json: ?[]u8 = null;
+    if (!Window.WindowState.zmxKillMode()) {
+        json = session_mod.captureColumnSnapshot(state.alloc, ws, col_width, col_tabbed, doomed);
+    }
+    const uuids = blk: {
+        var first = true;
+        for (doomed) |panel| {
+            const tp = panel.asTerminal() orelse continue;
+            if (tp.pane_uuid[0] == 0) continue;
+            if (pos + uuid.len + 1 > uuid_buf.len) break;
+            if (!first) {
+                uuid_buf[pos] = ' ';
+                pos += 1;
+            }
+            first = false;
+            @memcpy(uuid_buf[pos..][0..uuid.len], &tp.pane_uuid);
+            pos += uuid.len;
+        }
+        break :blk uuid_buf[0..pos];
+    };
+
+    Window.WindowState.zmxTargetClosed(state, .pane, ws.tab_uuid, col_index, col_width, col_tabbed, uuids, json);
+    if (json) |j| state.alloc.free(j);
+}
+
 fn onClosePage(_: *c.AdwTabView, page: *c.AdwTabPage, user_data: c.gpointer) callconv(.c) c.gboolean {
     const self: *PaneGroup = @ptrCast(@alignCast(user_data));
     c.adw_tab_view_close_page_finish(self.tab_view, page, 1);
@@ -615,6 +695,9 @@ fn onPageDetached(tab_view: *c.AdwTabView, page: *c.AdwTabPage, _: c.gint, user_
     // User-initiated close (clicked tab close button): clean up the panel
     if (self.findPanelIndexByWidget(child)) |idx| {
         const panel = self.panels.items[idx];
+        // Explicit terminal close: keep its session + record a revive
+        // snapshot (or kill under kill-mode) before teardown.
+        zmxPanelsClosed(self, &.{panel});
         _ = self.panels.orderedRemove(idx);
         panel.destroy(self.alloc);
         if (self.active_panel >= self.panels.items.len and self.panels.items.len > 0) {

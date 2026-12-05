@@ -4,6 +4,7 @@ const PaneGroup = @import("pane_group.zig").PaneGroup;
 const Pane = @import("pane.zig").Pane;
 const Panel = @import("panel.zig").Panel;
 const Column = @import("column.zig").Column;
+const uuid = @import("uuid.zig");
 
 pub const StatusEntry = struct {
     key: [64]u8 = undefined,
@@ -203,6 +204,10 @@ pub const Workspace = struct {
     ports_len: usize = 0,
     is_pinned: bool = false,
     port_ordinal: u32 = std.math.maxInt(u32),
+    /// Stable per-tab identity: random UUID (36 chars), persisted in
+    /// session.json. Survives restarts so external tools (zmx sessions)
+    /// can key on it. All-zero until minted.
+    tab_uuid: [uuid.len]u8 = [_]u8{0} ** uuid.len,
 
     // Sidebar metadata (ephemeral, not persisted)
     metadata: WorkspaceMetadata = .{},
@@ -323,6 +328,28 @@ pub const Workspace = struct {
         return .{ .container = container, .fixed = fixed };
     }
 
+    /// Space-separated pane UUIDs of every terminal in this workspace
+    /// (columns → groups → panels). Used for zmx session kills.
+    pub fn collectPaneUuids(self: *Workspace, buf: []u8) []const u8 {
+        var pos: usize = 0;
+        for (self.columns.items) |*col| {
+            for (col.groups.items) |grp| {
+                for (grp.panels.items) |panel| {
+                    const pane = panel.asTerminal() orelse continue;
+                    if (pane.pane_uuid[0] == 0) continue;
+                    if (pos + uuid.len + 1 > buf.len) return buf[0..pos];
+                    if (pos > 0) {
+                        buf[pos] = ' ';
+                        pos += 1;
+                    }
+                    @memcpy(buf[pos..][0..uuid.len], pane.pane_uuid[0..]);
+                    pos += uuid.len;
+                }
+            }
+        }
+        return buf[0..pos];
+    }
+
     pub fn create(alloc: std.mem.Allocator, title: []const u8) !*Workspace {
         const ws = try alloc.create(Workspace);
         const widgets = initWidgets();
@@ -334,6 +361,7 @@ pub const Workspace = struct {
             .columns = .empty,
             .alloc = alloc,
         };
+        uuid.generate(&ws.tab_uuid);
         ws.setTitle(title);
 
         ws.tick_callback_id = c.gtk_widget_add_tick_callback(
@@ -361,6 +389,7 @@ pub const Workspace = struct {
             .columns = .empty,
             .alloc = alloc,
         };
+        uuid.generate(&ws.tab_uuid);
         ws.setTitle("Terminal");
 
         ws.tick_callback_id = c.gtk_widget_add_tick_callback(
@@ -376,8 +405,16 @@ pub const Workspace = struct {
         return ws;
     }
 
-    /// Add a new column at the end of the strip with one pane group.
+    /// Add a new column after the focused column with one pane group.
     pub fn addColumn(self: *Workspace, cwd: ?[*:0]const u8) !*PaneGroup {
+        const insert_idx = @min(self.focused_column + 1, self.columns.items.len);
+        return self.addColumnAt(insert_idx, cwd);
+    }
+
+    /// Add a new column at an exact index in the raw column array (closing
+    /// columns included). Undo-close uses this to put a revived column back
+    /// between its surviving neighbors instead of next to the focused column.
+    pub fn addColumnAt(self: *Workspace, insert_at: usize, cwd: ?[*:0]const u8) !*PaneGroup {
         const grp = try PaneGroup.create(self.alloc, cwd, self.id);
         errdefer grp.destroy();
 
@@ -404,7 +441,7 @@ pub const Workspace = struct {
         col.layout_mode = .stacked;
         col.stacked_anim = 1.0;
 
-        const insert_idx = @min(self.focused_column + 1, self.columns.items.len);
+        const insert_idx = @min(insert_at, self.columns.items.len);
         try self.columns.insert(self.alloc, insert_idx, col);
         self.focused_column = insert_idx;
         self.panToFocusedColumn();
@@ -427,6 +464,22 @@ pub const Workspace = struct {
 
         self.applyLayout();
         return grp;
+    }
+
+    /// Add a new column at a position in the live (non-closing) strip.
+    /// `live_index == liveColumnCount()` appends; larger values clamp.
+    pub fn addColumnAtLiveIndex(self: *Workspace, live_index: usize, cwd: ?[*:0]const u8) !*PaneGroup {
+        return self.addColumnAt(self.rawIndexForLive(live_index), cwd);
+    }
+
+    fn rawIndexForLive(self: *const Workspace, live_index: usize) usize {
+        var live: usize = 0;
+        for (self.columns.items, 0..) |col, i| {
+            if (col.closing) continue;
+            if (live == live_index) return i;
+            live += 1;
+        }
+        return self.columns.items.len;
     }
 
     /// Position all pane group widgets according to column layout and camera.
@@ -2193,9 +2246,26 @@ pub const Workspace = struct {
         group.focus();
     }
 
+    /// True when closing one pane/tab in the focused group empties the
+    /// whole workspace (the single live column holds the single panel) —
+    /// the case where the dispatcher pre-captures the workspace snapshot
+    /// so one undo restores the doomed pane together with its tab.
+    pub fn willEmptyAfterPaneClose(self: *Workspace) bool {
+        if (self.liveColumnCount() != 1) return false;
+        const grp = self.focusedGroup() orelse return false;
+        return grp.panels.items.len <= 1;
+    }
+
     pub fn closeTabInFocusedGroup(self: *Workspace) bool {
         const grp = self.focusedGroup() orelse return true;
-        if (grp.focusedTerminalPane()) |pane| self.clearPaneHistoryFor(pane.id);
+        if (grp.focusedTerminalPane()) |pane| {
+            self.clearPaneHistoryFor(pane.id);
+        }
+        // removeActivePanel destroys the panel via a programmatic
+        // close-page (detached-handler cleanup is suppressed). zmx
+        // session keep/kill handling lives in WindowState, which knows
+        // the window context and captures the doomed panel BEFORE this
+        // call (Window.closeTabFocused).
         const empty = grp.removeActivePanel();
         if (empty) {
             return self.closeEmptyGroup(grp.id);

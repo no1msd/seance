@@ -100,6 +100,24 @@ pub const WindowManager = struct {
 
         // Other windows still open — safe to clean up ghostty surfaces
         // since the main loop is still running for the remaining windows.
+        // Close-history record BEFORE teardown: the window detaches its
+        // sessions (like quitting) and is revivable while they live. It is
+        // pruned from session.json as upstream — this file, not the
+        // restore data, holds the revive memory.
+        {
+            const cfg = @import("config.zig").get();
+            if (cfg.zmx_attach) {
+                var uuid_buf: [16384]u8 = undefined;
+                const uuids = Window.WindowState.collectZmxUuidsOfWindow(win, &uuid_buf);
+                if (session.captureWindowJson(self.allocator, win, false)) |snap| {
+                    defer self.allocator.free(snap);
+                    win.zmxTargetClosed(.window, null, 0, 0, false, uuids, snap);
+                } else {
+                    win.zmxTargetClosed(.window, null, 0, 0, false, uuids, null);
+                }
+            }
+        }
+
         for (win.workspaces.items) |ws| {
             ws.destroy();
         }

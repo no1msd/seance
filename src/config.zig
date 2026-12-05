@@ -71,6 +71,13 @@ pub const Config = struct {
     // Antigravity CLI integration
     antigravity_hooks: bool = true,
 
+    // zmx integration: each terminal pane runs inside `zmx attach
+    // seance-<pane-uuid>`, sessions survive restarts and are re-attached on
+    // the next launch. Closing panes/tabs/windows keeps their sessions
+    // detached and records a revive snapshot in the close history; whole-app
+    // quit kills nothing. Requires zmx on PATH. See zmx.zig for kill policy.
+    zmx_attach: bool = false,
+
     // Notifications
     notification_sound: NotificationSound = .default,
 
@@ -280,6 +287,7 @@ pub fn saveConfig(cfg: *const Config) void {
     writeBool(w, "pi-hooks", cfg.pi_hooks) catch return;
     writeBool(w, "opencode-hooks", cfg.opencode_hooks) catch return;
     writeBool(w, "antigravity-hooks", cfg.antigravity_hooks) catch return;
+    writeBool(w, "zmx-attach", cfg.zmx_attach) catch return;
 
     // [notifications]
     w.print("\n[notifications]\n", .{}) catch return;
@@ -496,6 +504,9 @@ fn applyValue(config: *Config, section: []const u8, key: []const u8, raw_val: []
         } else if (eql(key, "antigravity-hooks")) {
             config.antigravity_hooks = parseBool(val) orelse config.antigravity_hooks;
             return true;
+        } else if (eql(key, "zmx-attach")) {
+            config.zmx_attach = parseBool(val) orelse config.zmx_attach;
+            return true;
         }
     } else if (eql(section, "notifications")) {
         if (eql(key, "sound")) {
@@ -694,6 +705,7 @@ test "parseToml: terminal cursor shapes" {
 
 test "parseToml: boolean values in behavior section" {
     var cfg = Config{};
+    try std.testing.expectEqual(false, cfg.zmx_attach);
     parseToml(&cfg,
         \\[behavior]
         \\focus-follows-mouse = true
@@ -701,12 +713,14 @@ test "parseToml: boolean values in behavior section" {
         \\opencode-hooks = false
         \\antigravity-hooks = false
         \\desktop-notifications = false
+        \\zmx-attach = true
     );
     try std.testing.expectEqual(true, cfg.focus_follows_mouse);
     try std.testing.expectEqual(false, cfg.confirm_close_window);
     try std.testing.expectEqual(false, cfg.opencode_hooks);
     try std.testing.expectEqual(false, cfg.antigravity_hooks);
     try std.testing.expectEqual(false, cfg.desktop_notifications);
+    try std.testing.expectEqual(true, cfg.zmx_attach);
 }
 
 test "parseToml: notification sound variants" {

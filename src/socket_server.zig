@@ -285,6 +285,11 @@ pub const SocketServer = struct {
         if (eql(method, "surface.clear_git")) return handleSurfaceClearGit(params, id, buf);
         if (eql(method, "surface.report_state")) return handleSurfaceReportState(params, id, buf);
 
+        // zmx methods
+        if (eql(method, "zmx.undo_close")) return handleZmxUndoClose(id, buf);
+        if (eql(method, "zmx.kill_unattached")) return handleZmxKillUnattached(id, buf);
+        if (eql(method, "zmx.status")) return handleZmxStatus(id, buf);
+
         return writeJsonError(buf, id, "method_not_found", "Unknown method");
     }
 
@@ -511,7 +516,8 @@ pub const SocketServer = struct {
             "\"surface.send_text\",\"surface.send_key\",\"surface.trigger_flash\",\"surface.health\"," ++
             "\"surface.read_screen\",\"surface.expel\",\"surface.resize_row\",\"surface.reorder\"," ++
             "\"notification.create\",\"notification.list\",\"notification.clear\"," ++
-            "\"surface.report_cwd\",\"surface.report_git\",\"surface.clear_git\",\"surface.report_state\"]";
+            "\"surface.report_cwd\",\"surface.report_git\",\"surface.clear_git\",\"surface.report_state\"," ++
+            "\"zmx.undo_close\",\"zmx.kill_unattached\",\"zmx.status\"]";
         var result_buf: [1024]u8 = undefined;
         const result = std.fmt.bufPrint(&result_buf, "{{\"methods\":{s}}}", .{methods}) catch
             return writeJsonError(buf, id, "internal", "Buffer overflow");
@@ -608,8 +614,9 @@ pub const SocketServer = struct {
 
                             const is_selected = (grp.active_panel == panel_idx);
 
-                            W.print(&result_buf, &pos, &overflow, "{{\"id\":{d},\"title\":\"{s}\",\"cwd\":\"{s}\",\"selected\":{s},\"focused\":{s}}}", .{
+                            W.print(&result_buf, &pos, &overflow, "{{\"id\":{d},\"pane_uuid\":\"{s}\",\"title\":\"{s}\",\"cwd\":\"{s}\",\"selected\":{s},\"focused\":{s}}}", .{
                                 pane.id,
+                                pane.pane_uuid[0..],
                                 escaped_title,
                                 escaped_cwd,
                                 if (is_selected) "true" else "false",
@@ -755,9 +762,10 @@ pub const SocketServer = struct {
             } else "";
 
             const panel_count: usize = if (ws.focusedGroup()) |fg| fg.panels.items.len else 0;
-            const entry = std.fmt.bufPrint(result_buf[pos..], "{{\"id\":{d},\"index\":{d},\"title\":\"{s}\",\"active\":{s},\"pinned\":{s},\"panel_count\":{d},\"cwd\":\"{s}\"{s}}}", .{
+            const entry = std.fmt.bufPrint(result_buf[pos..], "{{\"id\":{d},\"index\":{d},\"tab_uuid\":\"{s}\",\"title\":\"{s}\",\"active\":{s},\"pinned\":{s},\"panel_count\":{d},\"cwd\":\"{s}\"{s}}}", .{
                 ws.id,
                 i,
+                ws.tab_uuid[0..],
                 escaped_title,
                 if (i == state.active_workspace) "true" else "false",
                 if (ws.is_pinned) "true" else "false",
@@ -815,9 +823,10 @@ pub const SocketServer = struct {
         }
 
         var result_buf: [256]u8 = undefined;
-        const result = std.fmt.bufPrint(&result_buf, "{{\"id\":{d},\"index\":{d}}}", .{
+        const result = std.fmt.bufPrint(&result_buf, "{{\"id\":{d},\"index\":{d},\"tab_uuid\":\"{s}\"}}", .{
             ws.id,
             state.active_workspace,
+            ws.tab_uuid[0..],
         }) catch return writeJsonError(buf, id, "internal", "Buffer overflow");
         return writeJsonOk(buf, id, result);
     }
@@ -846,11 +855,15 @@ pub const SocketServer = struct {
     }
 
     fn handleWorkspaceClose(params: ?std.json.Value, id: []const u8, buf: []u8) []const u8 {
+        const Window = @import("window.zig");
+        const kill = getParamBool(params, "zmx_kill") orelse false;
         const state = getActiveState() orelse return writeJsonError(buf, id, "not_ready", "No active window");
 
         if (getParamInt(params, "workspace_id")) |ws_id| {
             for (state.workspaces.items, 0..) |ws, i| {
                 if (ws.id == ws_id) {
+                    if (kill) Window.WindowState.setZmxKillMode(true);
+                    defer if (kill) Window.WindowState.setZmxKillMode(false);
                     state.closeWorkspace(i);
                     return writeJsonOk(buf, id, "{}");
                 }
@@ -860,11 +873,15 @@ pub const SocketServer = struct {
 
         if (getParamInt(params, "index")) |idx| {
             if (idx >= state.workspaces.items.len) return writeJsonError(buf, id, "not_found", "Workspace index out of range");
+            if (kill) Window.WindowState.setZmxKillMode(true);
+            defer if (kill) Window.WindowState.setZmxKillMode(false);
             state.closeWorkspace(idx);
             return writeJsonOk(buf, id, "{}");
         }
 
         // Default: close active workspace
+        if (kill) Window.WindowState.setZmxKillMode(true);
+        defer if (kill) Window.WindowState.setZmxKillMode(false);
         state.closeWorkspace(state.active_workspace);
         return writeJsonOk(buf, id, "{}");
     }
@@ -1052,14 +1069,20 @@ pub const SocketServer = struct {
     }
 
     fn handleSurfaceClose(params: ?std.json.Value, id: []const u8, buf: []u8) []const u8 {
+        const Window = @import("window.zig");
+        const kill = getParamBool(params, "zmx_kill") orelse false;
         const surface_id = getParamInt(params, "surface_id") orelse {
             // Close focused pane
             const state = getActiveState() orelse return writeJsonError(buf, id, "not_ready", "No active window");
+            if (kill) Window.WindowState.setZmxKillMode(true);
+            defer if (kill) Window.WindowState.setZmxKillMode(false);
             state.closeFocusedPane();
             return writeJsonOk(buf, id, "{}");
         };
         const wm = getWindowManager() orelse return writeJsonError(buf, id, "not_ready", "Window manager not initialized");
         const state = wm.findByPaneId(surface_id) orelse return writeJsonError(buf, id, "not_found", "Surface not found");
+        if (kill) Window.WindowState.setZmxKillMode(true);
+        defer if (kill) Window.WindowState.setZmxKillMode(false);
         state.closePaneById(surface_id);
         return writeJsonOk(buf, id, "{}");
     }
@@ -2000,6 +2023,41 @@ pub const SocketServer = struct {
         const result = findPaneAndWorkspace(surface_id) orelse return writeJsonError(buf, id, "not_found", "Surface not found");
         result.pane.shell_state = shell_state;
         return writeJsonOk(buf, id, "{}");
+    }
+
+    // ── zmx: close history + session sweep ─────────────────────────────
+
+    fn handleZmxUndoClose(id: []const u8, buf: []u8) []const u8 {
+        const close_history = @import("close_history.zig");
+        if (!@import("config.zig").get().zmx_attach) {
+            return writeJsonError(buf, id, "disabled", "zmx-attach is off");
+        }
+        const revived = close_history.undoLast();
+        var result_buf: [64]u8 = undefined;
+        const result = std.fmt.bufPrint(&result_buf, "{{\"revived\":{s}}}", .{if (revived) "true" else "false"}) catch
+            return writeJsonError(buf, id, "internal", "Buffer overflow");
+        return writeJsonOk(buf, id, result);
+    }
+
+    fn handleZmxKillUnattached(id: []const u8, buf: []u8) []const u8 {
+        const close_history = @import("close_history.zig");
+        if (!@import("config.zig").get().zmx_attach) {
+            return writeJsonError(buf, id, "disabled", "zmx-attach is off");
+        }
+        close_history.killUnattached();
+        return writeJsonOk(buf, id, "{\"started\":true}");
+    }
+
+    fn handleZmxStatus(id: []const u8, buf: []u8) []const u8 {
+        const close_history = @import("close_history.zig");
+        const cfg = @import("config.zig").get();
+        var result_buf: [256]u8 = undefined;
+        const result = std.fmt.bufPrint(&result_buf, "{{\"enabled\":{s},\"history\":{d},\"unattached\":{d}}}", .{
+            if (cfg.zmx_attach) "true" else "false",
+            close_history.entryCount(),
+            close_history.unattachedCount(),
+        }) catch return writeJsonError(buf, id, "internal", "Buffer overflow");
+        return writeJsonOk(buf, id, result);
     }
 
     /// Find a pane by panel_id across all windows/workspaces.

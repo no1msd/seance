@@ -75,6 +75,33 @@ pub fn main(init: std.process.Init) !void {
     runner.run("error: missing params", &harness, testErrorMissingParams);
     runner.run("workspace.close", &harness, testWorkspaceClose);
 
+    // ── zmx integration: separate mock-zmx harness ──
+    // The mock records every invocation to a file (session store), fakes
+    // daemon semantics, and models per-session state as socket files under
+    // $XDG_RUNTIME_DIR/zmx + client liveness via the recorded pid.
+    // No real zmx daemon is ever contacted.
+    {
+        var zmx_harness = Harness.startZmx(alloc, seance_bin, backend, "zmx-attach = true\n") catch |e| {
+            std.debug.print("error: failed to start zmx harness: {}\n", .{e});
+            std.process.exit(1);
+        };
+        defer zmx_harness.shutdown();
+        runner.run("zmx lifecycle: attach, keep on close, kill on zmx_kill", &zmx_harness, testZmxLifecycle);
+        runner.run("zmx undo close: keep + revive re-attaches", &zmx_harness, testZmxUndoClose);
+        runner.run("zmx tab undo: whole-tab close revives in place", &zmx_harness, testZmxTabUndo);
+        runner.run("zmx window close: keeps sessions, prunes session.json, undoable", &zmx_harness, testZmxWindowKeepUndo);
+        // Runs LAST: closes the app (window.close on the only window = quit).
+        runner.run("zmx lifecycle: quit keeps sessions", &zmx_harness, testZmxQuitKeepsSessions);
+    }
+    {
+        var sweep_harness = Harness.startZmx(alloc, seance_bin, backend, "zmx-attach = true\n") catch |e| {
+            std.debug.print("error: failed to start zmx sweep harness: {}\n", .{e});
+            std.process.exit(1);
+        };
+        defer sweep_harness.shutdown();
+        runner.run("zmx kill-unattached: sweeps detached seance-* sessions", &sweep_harness, testZmxKillUnattached);
+    }
+
     runner.summary();
     if (runner.fail > 0) std.process.exit(1);
 }
@@ -163,9 +190,10 @@ const Runner = struct {
 const TestError = error{
     AssertionFailed,
     SocketError,
-    Timeout,
     Skip,
+    Timeout,
     Unexpected,
+    OutOfMemory,
 };
 
 fn expect(ok: bool) TestError!void {
@@ -174,10 +202,17 @@ fn expect(ok: bool) TestError!void {
 
 // ── Harness ────────────────────────────────────────────────────────────
 
+/// Per-process counter keeping concurrent harness tmp dirs disjoint.
+var harness_seq: usize = 0;
+
 const Harness = struct {
     alloc: Allocator,
     tmp_dir: []const u8,
     socket_path: []const u8,
+    /// harness HOME dir (mock-zmx logs land here)
+    home_dir: []const u8 = "",
+    /// mock-zmx invocation log path (zmx-mock harnesses only)
+    mock_log: []const u8 = "",
     /// cage pid (Wayland) or Xvfb pid (X11). Null if backend wraps seance directly.
     display_pid: ?posix.pid_t,
     /// seance pid (only set for Xvfb where seance is a separate process)
@@ -187,9 +222,20 @@ const Harness = struct {
     const POLL_INTERVAL_MS = 100;
 
     pub fn start(alloc: Allocator, seance_bin: []const u8, backend: DisplayBackend) !Harness {
+        return startZmx(alloc, seance_bin, backend, "");
+    }
+
+    /// behavior_cfg: extra [behavior] lines written into the harness
+    /// config (e.g. "zmx-attach = true\n"). Non-empty enables the mock-zmx
+    /// harness: PATH is fronted by a mock `zmx` that records every
+    /// invocation (the mock session store) instead of touching real
+    /// sessions. Empty = plain harness (no zmx, no mock).
+    pub fn startZmx(alloc: Allocator, seance_bin: []const u8, backend: DisplayBackend, behavior_cfg: []const u8) !Harness {
+        const zmx_mock = behavior_cfg.len > 0;
         // 1. Create isolated temp directory
         const pid = if (@hasDecl(std.os, "linux")) std.os.linux.getpid() else std.c.getpid();
-        const tmp_dir = try std.fmt.allocPrint(alloc, "/tmp/seance-e2e-{d}", .{pid});
+        harness_seq += 1;
+        const tmp_dir = try std.fmt.allocPrint(alloc, "/tmp/seance-e2e-{d}-{d}", .{ pid, harness_seq });
 
         // Clean up any stale dir from a previous crashed run
         std.Io.Dir.cwd().deleteTree(io.get(), tmp_dir) catch {};
@@ -209,10 +255,30 @@ const Harness = struct {
         {
             const f = try std.Io.Dir.createFileAbsolute(io.get(), config_path, .{});
             defer f.close(io.get());
-            var buf: [512]u8 = undefined;
+            var buf: [1024]u8 = undefined;
             var w = f.writer(io.get(), &buf);
-            try w.interface.print("[socket]\npath = \"{s}\"\n\n[behavior]\nconfirm-close-window = false\n", .{socket_path});
+            if (zmx_mock) {
+                try w.interface.print(
+                    "[socket]\npath = \"{s}\"\n\n[behavior]\nconfirm-close-window = false\n{s}",
+                    .{ socket_path, behavior_cfg },
+                );
+            } else {
+                try w.interface.print("[socket]\npath = \"{s}\"\n\n[behavior]\nconfirm-close-window = false\n", .{socket_path});
+            }
             try w.interface.flush();
+        }
+
+        const mock_log_path = try std.fmt.allocPrint(alloc, "{s}/home/zmx-mock.log", .{tmp_dir});
+        var extra_env: std.ArrayList([]const u8) = .empty;
+        if (zmx_mock) {
+            try createMockZmx(alloc, home_dir);
+            const path_val = std.fmt.allocPrint(
+                alloc,
+                "PATH={s}/bin:{s}",
+                .{ home_dir, io.getenv("PATH") orelse "/run/current-system/sw/bin:/bin" },
+            ) catch return error.OutOfMemory;
+            try extra_env.append(alloc, path_val);
+            try extra_env.append(alloc, try std.fmt.allocPrint(alloc, "ZMX_MOCK_LOG={s}", .{mock_log_path}));
         }
 
         const xdg_config = std.fs.path.dirname(config_dir) orelse config_dir;
@@ -221,6 +287,8 @@ const Harness = struct {
             .alloc = alloc,
             .tmp_dir = tmp_dir,
             .socket_path = socket_path,
+            .home_dir = home_dir,
+            .mock_log = if (zmx_mock) mock_log_path else "",
             .display_pid = null,
             .seance_pid = null,
         };
@@ -228,11 +296,11 @@ const Harness = struct {
         switch (backend) {
             .native => {
                 // Use the existing display (XWayland/X11) — no display server to spawn
-                harness.seance_pid = try spawnSeanceNative(alloc, seance_bin, xdg_config, home_dir, run_dir, cache_dir);
+                harness.seance_pid = try spawnSeanceNative(alloc, seance_bin, xdg_config, home_dir, run_dir, cache_dir, extra_env.items);
             },
             .cage => {
                 // cage wraps seance as its child — single process to manage
-                harness.display_pid = try spawnCage(alloc, seance_bin, xdg_config, home_dir, run_dir, cache_dir);
+                harness.display_pid = try spawnCage(alloc, seance_bin, xdg_config, home_dir, run_dir, cache_dir, extra_env.items);
             },
             .xvfb => {
                 const display = try findFreeDisplay(alloc);
@@ -241,7 +309,7 @@ const Harness = struct {
                 // Give Xvfb a moment to initialize
                 io.sleep(300 * std.time.ns_per_ms);
 
-                harness.seance_pid = try spawnSeanceX11(alloc, seance_bin, display, xdg_config, home_dir, run_dir, cache_dir);
+                harness.seance_pid = try spawnSeanceX11(alloc, seance_bin, display, xdg_config, home_dir, run_dir, cache_dir, extra_env.items);
             },
         }
 
@@ -375,6 +443,508 @@ const Harness = struct {
     }
 };
 
+// ── zmx lifecycle (against the mock-zmx session store) ─────────────────
+//
+// The mock `zmx` records every invocation to $HOME/zmx-mock.log and keeps
+// sessions as files under $XDG_RUNTIME_DIR/zmx (clients=1 while the
+// attach'd process lives). Policy under test:
+//   - every new terminal (startup tab, created tab, split, created window)
+//     attaches its own `seance-<pane-uuid>` session
+//   - explicit closes KEEP sessions: no kill line, the snapshot lands in
+//     close_history.json (never in session.json), and the app rescans
+//   - zmx_kill=true closes DESTROY the sessions (kill line, no history)
+//   - undo-close revives the newest entry; shells re-attach (new attach
+//     line) with the pane's ORIGINAL uuid (system.tree membership)
+//   - whole-app quit kills NOTHING (re-attach on next launch)
+
+fn seance(h: *Harness, uuid_str: []const u8) []const u8 {
+    return std.fmt.allocPrint(h.alloc, "seance-{s}", .{uuid_str}) catch return "";
+}
+
+/// UUIDs present in `after` that were not in `before`.
+fn newUuids(before: []const []const u8, after: []const []const u8) []const u8 {
+    for (after) |a| {
+        var found = false;
+        for (before) |b| {
+            if (std.mem.eql(u8, a, b)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return a;
+    }
+    return "";
+}
+
+fn uuidInList(list: []const []const u8, needle: []const u8) bool {
+    for (list) |u| {
+        if (std.mem.eql(u8, u, needle)) return true;
+    }
+    return false;
+}
+
+fn closeHistoryPath(h: *Harness) []const u8 {
+    return std.fmt.allocPrint(h.alloc, "{s}/.config/seance/close_history.json", .{h.home_dir}) catch return "";
+}
+
+/// Poll close_history.json until it contains (or, with want=false, no
+/// longer contains) the given substring.
+fn waitForHistory(h: *Harness, needle: []const u8, want: bool) TestError!void {
+    const path = closeHistoryPath(h);
+    var buf: [262144]u8 = undefined;
+    var elapsed: u64 = 0;
+    while (elapsed < 20_000) {
+        const got = readFileBuf(path, &buf) orelse "";
+        const has = std.mem.indexOf(u8, got, needle) != null;
+        if (has == want) return;
+        io.sleep(POLL_SLEEP_MS * std.time.ns_per_ms);
+        elapsed += POLL_SLEEP_MS;
+    }
+    std.debug.print("  close_history {s} want={}\n", .{ needle, want });
+    return TestError.Timeout;
+}
+
+fn testZmxLifecycle(h: *Harness) TestError!void {
+    // 0. Feature reports itself enabled through the socket API.
+    const status = try h.callOk("zmx.status", null);
+    if (status != .object) return TestError.AssertionFailed;
+    const enabled = status.object.get("enabled") orelse return TestError.AssertionFailed;
+    if (enabled != .bool or !enabled.bool) return TestError.AssertionFailed;
+
+    // 1. Startup tab's terminal attached its own session.
+    var snap0: std.ArrayList([]const u8) = .empty;
+    try treePaneUuids(h, &snap0);
+    if (snap0.items.len == 0) return TestError.AssertionFailed;
+    try waitForMockLog(h, "attach");
+    try waitForMockLog(h, seance(h, snap0.items[0]));
+
+    // 2. workspace.create → new tab, its terminal gets its OWN uuid+session.
+    const created = try h.callOk("workspace.create", "{\"title\":\"zmx-tab\"}");
+    if (created != .object) return TestError.AssertionFailed;
+    const ws_id_val = created.object.get("id") orelse return TestError.AssertionFailed;
+    if (ws_id_val != .integer) return TestError.AssertionFailed;
+    const ws_id: u64 = @intCast(ws_id_val.integer);
+    const tab_uuid_val = created.object.get("tab_uuid") orelse return TestError.AssertionFailed;
+    if (tab_uuid_val != .string) return TestError.AssertionFailed;
+    const tab_uuid = tab_uuid_val.string;
+
+    var snap1: std.ArrayList([]const u8) = .empty;
+    try treePaneUuids(h, &snap1);
+    const u_new_tab = newUuids(snap0.items, snap1.items);
+    if (u_new_tab.len == 0) {
+        std.debug.print("  no new tab uuid after create\n", .{});
+        return TestError.AssertionFailed;
+    }
+    try waitForMockLog(h, seance(h, u_new_tab));
+
+    // 3. surface.split (focused = new tab) → THIRD terminal, own session.
+    const split = try h.callOk("surface.split", null);
+    if (split != .object) return TestError.AssertionFailed;
+    const sid_val = split.object.get("surface_id") orelse return TestError.AssertionFailed;
+    if (sid_val != .integer) return TestError.AssertionFailed;
+    const split_sid: u64 = @intCast(sid_val.integer);
+
+    var snap2: std.ArrayList([]const u8) = .empty;
+    try treePaneUuids(h, &snap2);
+    const u_split = newUuids(snap1.items, snap2.items);
+    if (u_split.len == 0) {
+        std.debug.print("  no new pane uuid after split\n", .{});
+        return TestError.AssertionFailed;
+    }
+    try waitForMockLog(h, seance(h, u_split));
+
+    // 4. Plain split close KEEPS the session: no kill line, the snapshot
+    // is recorded in close_history.json (and the scan pipeline is alive,
+    // proven by a `zmx list` invocation in the mock log).
+    const close_surface = std.fmt.allocPrint(h.alloc, "{{\"surface_id\":{d}}}", .{split_sid}) catch
+        return TestError.Unexpected;
+    _ = try h.callOk("surface.close", close_surface);
+    try waitForHistory(h, u_split, true);
+    try waitForMockLog(h, "zmx list");
+    // Grace window: a stray kill here would be a policy regression.
+    try expectNoMockLog(h, try std.fmt.allocPrint(h.alloc, "kill --force {s}", .{seance(h, u_split)}));
+
+    // 4b. Split twice more; close FOCUSED with zmx_kill=true DESTROYS
+    // exactly the doomed session and records no history for it.
+    _ = try h.callOk("surface.split", null);
+    var snap2b: std.ArrayList([]const u8) = .empty;
+    try treePaneUuids(h, &snap2b);
+    const u_split2 = newUuids(snap2.items, snap2b.items);
+    if (u_split2.len == 0) {
+        std.debug.print("  no new pane uuid after second split\n", .{});
+        return TestError.AssertionFailed;
+    }
+    try waitForMockLog(h, seance(h, u_split2));
+    _ = try h.callOk("surface.split", null);
+    var snap2c: std.ArrayList([]const u8) = .empty;
+    try treePaneUuids(h, &snap2c);
+    const u_split3 = newUuids(snap2b.items, snap2c.items);
+    if (u_split3.len == 0) {
+        std.debug.print("  no new pane uuid after third split\n", .{});
+        return TestError.AssertionFailed;
+    }
+    try waitForMockLog(h, seance(h, u_split3));
+    _ = try h.callOk("surface.close", "{\"zmx_kill\":true}");
+    try waitForMockLog(h, try std.fmt.allocPrint(h.alloc, "kill --force {s}", .{seance(h, u_split3)}));
+    // The sibling (u_split2) survived: closing FOCUSED killed exactly the
+    // doomed terminal.
+    try expectNoMockLog(h, try std.fmt.allocPrint(h.alloc, "kill --force {s}", .{seance(h, u_split2)}));
+
+    // 5. workspace.close with zmx_kill kills the tab's terminals.
+    const close_ws = std.fmt.allocPrint(h.alloc, "{{\"workspace_id\":{d},\"zmx_kill\":true}}", .{ws_id}) catch
+        return TestError.Unexpected;
+    _ = try h.callOk("workspace.close", close_ws);
+    try waitForMockLog(h, try std.fmt.allocPrint(h.alloc, "kill --force {s}", .{seance(h, u_new_tab)}));
+
+    // 6. The created tab carried a valid tab_uuid through the socket API.
+    if (tab_uuid.len != 36) return TestError.AssertionFailed;
+
+    // 6b. Kill-closing the LAST pane of a tab must still kill its session:
+    // the workspace cascade has to use the UUIDs captured before teardown,
+    // not collect them from the already-emptied tab.
+    var snap_last: std.ArrayList([]const u8) = .empty;
+    try treePaneUuids(h, &snap_last);
+    _ = try h.callOk("workspace.create", "{\"title\":\"zmx-kill-last\"}");
+    var snap_last2: std.ArrayList([]const u8) = .empty;
+    try treePaneUuids(h, &snap_last2);
+    const u_last = newUuids(snap_last.items, snap_last2.items);
+    if (u_last.len == 0) return TestError.AssertionFailed;
+    try waitForMockLog(h, seance(h, u_last));
+    _ = try h.callOk("surface.close", "{\"zmx_kill\":true}");
+    try waitForMockLog(h, try std.fmt.allocPrint(h.alloc, "kill --force {s}", .{seance(h, u_last)}));
+
+    // 7. The startup tab's terminal was never killed.
+    try expectNoMockLog(h, try std.fmt.allocPrint(h.alloc, "kill --force {s}", .{seance(h, snap0.items[0])}));
+}
+
+fn testZmxUndoClose(h: *Harness) TestError!void {
+    // Split → own session; close it (plain = keep + record); undo pops the
+    // newest entry and revives the pane WITH ITS ORIGINAL UUID — proven by
+    // the uuid reappearing in system.tree, and the snapshot vanishing from
+    // the history file.
+    var snap: std.ArrayList([]const u8) = .empty;
+    try treePaneUuids(h, &snap);
+
+    const split = try h.callOk("surface.split", null);
+    if (split != .object) return TestError.AssertionFailed;
+    const sid_val = split.object.get("surface_id") orelse return TestError.AssertionFailed;
+    if (sid_val != .integer) return TestError.AssertionFailed;
+    const split_sid: u64 = @intCast(sid_val.integer);
+
+    var snap2: std.ArrayList([]const u8) = .empty;
+    try treePaneUuids(h, &snap2);
+    const u = newUuids(snap.items, snap2.items);
+    if (u.len == 0) return TestError.AssertionFailed;
+    try waitForMockLog(h, seance(h, u));
+
+    _ = try h.callOk("surface.close", std.fmt.allocPrint(h.alloc, "{{\"surface_id\":{d}}}", .{split_sid}) catch
+        return TestError.Unexpected);
+    try waitForHistory(h, u, true);
+
+    const undo = try h.callOk("zmx.undo_close", null);
+    if (undo != .object) return TestError.AssertionFailed;
+    const revived = undo.object.get("revived") orelse return TestError.AssertionFailed;
+    if (revived != .bool or !revived.bool) {
+        std.debug.print("  undo_close did not revive\n", .{});
+        return TestError.AssertionFailed;
+    }
+
+    var snap3: std.ArrayList([]const u8) = .empty;
+    try treePaneUuids(h, &snap3);
+    if (!uuidInList(snap3.items, u)) {
+        std.debug.print("  revived pane uuid missing from tree\n", .{});
+        return TestError.AssertionFailed;
+    }
+    // The entry was consumed: its snapshot is gone from the history file.
+    try waitForHistory(h, u, false);
+}
+
+fn testZmxTabUndo(h: *Harness) TestError!void {
+    // Create a tab, close the WHOLE tab plainly (keep + record), then undo.
+    // This exercises the .tab revive path (reviveWorkspaceInto), not just
+    // the single-pane case: the restored tab returns with its tab_uuid and
+    // its terminal's original pane_uuid.
+    var before: std.ArrayList([]const u8) = .empty;
+    try treePaneUuids(h, &before);
+
+    const created = try h.callOk("workspace.create", "{\"title\":\"zmx-tab-undo\"}");
+    if (created != .object) return TestError.AssertionFailed;
+    const ws_id_val = created.object.get("id") orelse return TestError.AssertionFailed;
+    if (ws_id_val != .integer) return TestError.AssertionFailed;
+    const ws_id: u64 = @intCast(ws_id_val.integer);
+    const tab_uuid_val = created.object.get("tab_uuid") orelse return TestError.AssertionFailed;
+    if (tab_uuid_val != .string) return TestError.AssertionFailed;
+    const tab_uuid = tab_uuid_val.string;
+
+    var after: std.ArrayList([]const u8) = .empty;
+    try treePaneUuids(h, &after);
+    const u = newUuids(before.items, after.items);
+    if (u.len == 0) return TestError.AssertionFailed;
+    try waitForMockLog(h, seance(h, u));
+
+    _ = try h.callOk("workspace.close", std.fmt.allocPrint(h.alloc, "{{\"workspace_id\":{d}}}", .{ws_id}) catch
+        return TestError.Unexpected);
+    try waitForHistory(h, u, true);
+
+    const undo = try h.callOk("zmx.undo_close", null);
+    if (undo != .object) return TestError.AssertionFailed;
+    const revived = undo.object.get("revived") orelse return TestError.AssertionFailed;
+    if (revived != .bool or !revived.bool) {
+        std.debug.print("  tab undo_close did not revive\n", .{});
+        return TestError.AssertionFailed;
+    }
+    if (!try workspaceHasTab(h, tab_uuid)) {
+        std.debug.print("  revived tab_uuid missing from workspace.list\n", .{});
+        return TestError.AssertionFailed;
+    }
+    var after2: std.ArrayList([]const u8) = .empty;
+    try treePaneUuids(h, &after2);
+    if (!uuidInList(after2.items, u)) return TestError.AssertionFailed;
+    try waitForHistory(h, u, false);
+}
+
+fn workspaceHasTab(h: *Harness, tab_uuid: []const u8) TestError!bool {
+    const res = try h.callOk("workspace.list", null);
+    if (res != .object) return TestError.AssertionFailed;
+    const wss = res.object.get("workspaces") orelse return TestError.AssertionFailed;
+    if (wss != .array) return TestError.AssertionFailed;
+    for (wss.array.items) |ws| {
+        if (ws != .object) continue;
+        const t = ws.object.get("tab_uuid") orelse continue;
+        if (t == .string and std.mem.eql(u8, t.string, tab_uuid)) return true;
+    }
+    return false;
+}
+
+/// Poll zmx.status until its unattached count equals `want` (the value
+/// behind the sidebar row is produced asynchronously by the scan worker).
+fn waitForUnattached(h: *Harness, want: usize) TestError!void {
+    return waitForUnattachedWithin(h, want, 20_000);
+}
+
+fn waitForUnattachedWithin(h: *Harness, want: usize, timeout_ms: u64) TestError!void {
+    var elapsed: u64 = 0;
+    while (elapsed < timeout_ms) {
+        if (h.callOk("zmx.status", null)) |status| {
+            if (status == .object) {
+                if (status.object.get("unattached")) |v| {
+                    if (v == .integer and v.integer == want) return;
+                }
+            }
+        } else |_| {}
+        io.sleep(POLL_SLEEP_MS * std.time.ns_per_ms);
+        elapsed += POLL_SLEEP_MS;
+    }
+    std.debug.print("  unattached count never reached {d}\n", .{want});
+    return TestError.Timeout;
+}
+
+/// Assert the current unattached count without polling; used where the
+/// indicator must update synchronously with the API/keypress.
+fn expectUnattached(h: *Harness, want: usize) TestError!void {
+    const status = try h.callOk("zmx.status", null);
+    if (status != .object) return TestError.AssertionFailed;
+    const v = status.object.get("unattached") orelse return TestError.AssertionFailed;
+    if (v != .integer or v.integer != want) return TestError.AssertionFailed;
+}
+
+fn windowCount(h: *Harness) TestError!usize {
+    const res = try h.callOk("window.list", null);
+    if (res != .object) return TestError.AssertionFailed;
+    const wins = res.object.get("windows") orelse return TestError.AssertionFailed;
+    if (wins != .array) return TestError.AssertionFailed;
+    return wins.array.items.len;
+}
+
+fn waitForWindowCount(h: *Harness, want: usize) TestError!void {
+    var elapsed: u64 = 0;
+    while (elapsed < 15_000) {
+        const n = windowCount(h) catch {
+            io.sleep(POLL_SLEEP_MS * std.time.ns_per_ms);
+            elapsed += POLL_SLEEP_MS;
+            continue;
+        };
+        if (n == want) return;
+        io.sleep(POLL_SLEEP_MS * std.time.ns_per_ms);
+        elapsed += POLL_SLEEP_MS;
+    }
+    return TestError.Timeout;
+}
+
+fn testZmxWindowKeepUndo(h: *Harness) TestError!void {
+    var snap: std.ArrayList([]const u8) = .empty;
+    try treePaneUuids(h, &snap);
+    const n_before = try windowCount(h);
+
+    // Second window → its terminal attaches…
+    const create = try h.callOk("window.create", null);
+    if (create != .object) return TestError.AssertionFailed;
+    const win_idx_val = create.object.get("index") orelse return TestError.AssertionFailed;
+    if (win_idx_val != .integer) return TestError.AssertionFailed;
+    const win_idx: u64 = @intCast(win_idx_val.integer);
+
+    var snap2: std.ArrayList([]const u8) = .empty;
+    try treePaneUuids(h, &snap2);
+    const w2_uuid = newUuids(snap.items, snap2.items);
+    if (w2_uuid.len == 0) {
+        std.debug.print("  no new pane uuid after window.create\n", .{});
+        return TestError.AssertionFailed;
+    }
+    try waitForMockLog(h, seance(h, w2_uuid));
+
+    // …closing THAT window (others remain) keeps the session (no kill)…
+    _ = try h.callOk("window.close", std.fmt.allocPrint(h.alloc, "{{\"window_id\":{d}}}", .{win_idx}) catch
+        return TestError.Unexpected);
+    try expectNoMockLog(h, try std.fmt.allocPrint(h.alloc, "kill --force {s}", .{seance(h, w2_uuid)}));
+
+    // …records the FULL window in close_history.json…
+    try waitForHistory(h, w2_uuid, true);
+
+    // …and is NOT kept in session.json anymore (closed window is pruned
+    // from the restore file; only the history can bring it back).
+    var sbuf: [262144]u8 = undefined;
+    const spath = std.fmt.allocPrint(h.alloc, "{s}/.config/seance/session.json", .{h.home_dir}) catch
+        return TestError.Unexpected;
+    // saveAll runs synchronously in closeWindow, but autosave ticks may
+    // interleave; poll until the uuid is gone (want=false).
+    {
+        var elapsed: u64 = 0;
+        var gone = false;
+        while (elapsed < 15_000) {
+            if (readFileBuf(spath, &sbuf)) |got| {
+                if (std.mem.indexOf(u8, got, w2_uuid) == null) {
+                    gone = true;
+                    break;
+                }
+            }
+            io.sleep(POLL_SLEEP_MS * std.time.ns_per_ms);
+            elapsed += POLL_SLEEP_MS;
+        }
+        if (!gone) {
+            std.debug.print("  closed window still in session.json\n", .{});
+            return TestError.AssertionFailed;
+        }
+    }
+
+    // Undo restores the WINDOW itself.
+    const undo = try h.callOk("zmx.undo_close", null);
+    if (undo != .object) return TestError.AssertionFailed;
+    const revived = undo.object.get("revived") orelse return TestError.AssertionFailed;
+    if (revived != .bool or !revived.bool) return TestError.AssertionFailed;
+    try waitForWindowCount(h, n_before + 1);
+
+    var snap3: std.ArrayList([]const u8) = .empty;
+    try treePaneUuids(h, &snap3);
+    if (!uuidInList(snap3.items, w2_uuid)) {
+        std.debug.print("  revived window pane uuid missing from tree\n", .{});
+        return TestError.AssertionFailed;
+    }
+}
+
+fn testZmxQuitKeepsSessions(h: *Harness) TestError!void {
+    // A fresh window's terminal…
+    var snap: std.ArrayList([]const u8) = .empty;
+    try treePaneUuids(h, &snap);
+    if (snap.items.len == 0) return TestError.AssertionFailed;
+    const keep_uuid = snap.items[0];
+
+    _ = try h.callOk("window.create", null);
+    var snap2: std.ArrayList([]const u8) = .empty;
+    try treePaneUuids(h, &snap2);
+    const w2_uuid = newUuids(snap.items, snap2.items);
+    if (w2_uuid.len == 0) return TestError.AssertionFailed;
+    try waitForMockLog(h, seance(h, w2_uuid));
+
+    // …closing that window keeps its session (default policy: detach +
+    // history, never kill)…
+    const n = windowCount(h) catch return TestError.AssertionFailed;
+    _ = try h.callOk("window.close", std.fmt.allocPrint(h.alloc, "{{\"window_id\":{d}}}", .{n - 1}) catch
+        return TestError.Unexpected);
+    try expectNoMockLog(h, try std.fmt.allocPrint(h.alloc, "kill --force {s}", .{seance(h, w2_uuid)}));
+
+    // …and closing ALL windows (whole-app quit) keeps EVERY session.
+    // (Earlier tests may have left extra windows alive via undo — loop.)
+    {
+        var guard: usize = 0;
+        while (guard < 10) : (guard += 1) {
+            const live = windowCount(h) catch break; // socket gone → quit happened
+            _ = h.call("window.close", "{\"window_id\":0}") catch {};
+            if (live <= 1) break;
+        }
+    }
+    var elapsed: u64 = 0;
+    while (elapsed < 10_000) {
+        if (h.callRaw("system.ping", null)) |_| {
+            io.sleep(POLL_SLEEP_MS * std.time.ns_per_ms);
+            elapsed += POLL_SLEEP_MS;
+        } else |_| break;
+    }
+    if (elapsed >= 10_000) return TestError.Timeout; // app never quit
+
+    // Grace window: a stray kill for the surviving tab would be a bug.
+    try expectNoMockLog(h, try std.fmt.allocPrint(h.alloc, "kill --force {s}", .{seance(h, keep_uuid)}));
+    try expectNoMockLog(h, try std.fmt.allocPrint(h.alloc, "kill --force {s}", .{seance(h, w2_uuid)}));
+}
+
+fn testZmxKillUnattached(h: *Harness) TestError!void {
+    // Fresh app: split, close it plainly (session goes detached + history
+    // entry), then sweep. The sweep must destroy EXACTLY the detached
+    // seance-* session — the live startup terminal (clients=1 in the mock)
+    // and the split's survivor stay untouched, and foreign-named sessions
+    // are out of scope by the name filter itself.
+    var snap: std.ArrayList([]const u8) = .empty;
+    try treePaneUuids(h, &snap);
+    if (snap.items.len == 0) return TestError.AssertionFailed;
+    const startup_uuid = snap.items[0];
+    try waitForMockLog(h, seance(h, startup_uuid));
+
+    const split = try h.callOk("surface.split", null);
+    if (split != .object) return TestError.AssertionFailed;
+    const sid_val = split.object.get("surface_id") orelse return TestError.AssertionFailed;
+    if (sid_val != .integer) return TestError.AssertionFailed;
+    const split_sid: u64 = @intCast(sid_val.integer);
+    var snap2: std.ArrayList([]const u8) = .empty;
+    try treePaneUuids(h, &snap2);
+    const u_split = newUuids(snap.items, snap2.items);
+    if (u_split.len == 0) return TestError.AssertionFailed;
+    try waitForMockLog(h, seance(h, u_split));
+
+    _ = try h.callOk("surface.close", std.fmt.allocPrint(h.alloc, "{{\"surface_id\":{d}}}", .{split_sid}) catch
+        return TestError.Unexpected);
+    try waitForHistory(h, u_split, true);
+    // The closed split is now detached and counted for the sidebar row;
+    // the live startup terminal is not. Must update well before the 5s
+    // periodic tick, proving the close-triggered recheck.
+    try waitForUnattachedWithin(h, 1, 3_000);
+
+    _ = try h.callOk("zmx.kill_unattached", null);
+    // The indicator is dismissed synchronously with the sweep call; it must
+    // not wait for the async `zmx list`/kill round-trip.
+    try expectUnattached(h, 0);
+    try waitForMockLog(h, try std.fmt.allocPrint(h.alloc, "kill --force {s}", .{seance(h, u_split)}));
+
+    // Never the live startup terminal.
+    try expectNoMockLog(h, try std.fmt.allocPrint(h.alloc, "kill --force {s}", .{seance(h, startup_uuid)}));
+    // The follow-up scan drops the swept session from the count.
+    try waitForUnattached(h, 0);
+
+    // The next scan prunes the dead entry out of the history.
+    var elapsed: u64 = 0;
+    while (elapsed < 20_000) {
+        if (h.callOk("zmx.status", null)) |status| {
+            if (status == .object) {
+                if (status.object.get("history")) |hv| {
+                    if (hv == .integer and hv.integer == 0) return;
+                }
+            }
+        } else |_| {}
+        io.sleep(POLL_SLEEP_MS * std.time.ns_per_ms);
+        elapsed += POLL_SLEEP_MS;
+    }
+    std.debug.print("  history not drained after sweep\n", .{});
+    return TestError.Timeout;
+}
+
 // ── Process helpers ────────────────────────────────────────────────────
 
 /// Spawn seance using the existing display (XWayland or X11).
@@ -385,23 +955,22 @@ fn spawnSeanceNative(
     home_dir: []const u8,
     run_dir: []const u8,
     cache_dir: []const u8,
+    extra_env: []const []const u8,
 ) !posix.pid_t {
     const xdg_config_arg = try std.fmt.allocPrint(alloc, "XDG_CONFIG_HOME={s}", .{xdg_config});
     const run_dir_arg = try std.fmt.allocPrint(alloc, "XDG_RUNTIME_DIR={s}", .{run_dir});
     const cache_dir_arg = try std.fmt.allocPrint(alloc, "XDG_CACHE_HOME={s}", .{cache_dir});
     const home_dir_arg = try std.fmt.allocPrint(alloc, "HOME={s}", .{home_dir});
 
-    const child = try std.process.spawn(io.get(), .{ .argv = &.{
-        "env",
-        "GDK_BACKEND=x11",
-        xdg_config_arg,
-        run_dir_arg,
-        cache_dir_arg,
-        home_dir_arg,
-        "NO_AT_BRIDGE=1",
-        "DBUS_SESSION_BUS_ADDRESS=disabled:",
-        seance_bin,
-    }, .stdin = .ignore, .stdout = .ignore, .stderr = .inherit });
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(alloc, &.{"env"});
+    try argv.appendSlice(alloc, &scrub_env_args);
+    try argv.appendSlice(alloc, &.{"GDK_BACKEND=x11"});
+
+    try argv.appendSlice(alloc, extra_env);
+    try argv.appendSlice(alloc, &.{ xdg_config_arg, run_dir_arg, cache_dir_arg, home_dir_arg, "NO_AT_BRIDGE=1", "DBUS_SESSION_BUS_ADDRESS=disabled:", seance_bin });
+
+    const child = try std.process.spawn(io.get(), .{ .argv = argv.items, .stdin = .ignore, .stdout = .ignore, .stderr = .inherit });
     return child.id.?;
 }
 
@@ -414,29 +983,35 @@ fn spawnCage(
     home_dir: []const u8,
     run_dir: []const u8,
     cache_dir: []const u8,
+    extra_env: []const []const u8,
 ) !posix.pid_t {
     const xdg_config_arg = try std.fmt.allocPrint(alloc, "XDG_CONFIG_HOME={s}", .{xdg_config});
     const run_dir_arg = try std.fmt.allocPrint(alloc, "XDG_RUNTIME_DIR={s}", .{run_dir});
     const cache_dir_arg = try std.fmt.allocPrint(alloc, "XDG_CACHE_HOME={s}", .{cache_dir});
     const home_dir_arg = try std.fmt.allocPrint(alloc, "HOME={s}", .{home_dir});
 
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(alloc, &.{"env"});
+    try argv.appendSlice(alloc, &scrub_env_args);
+    try argv.appendSlice(alloc, &.{"WLR_BACKENDS=headless"});
+    try argv.appendSlice(alloc, extra_env);
+    try argv.appendSlice(alloc, &.{
+        xdg_config_arg,
+        run_dir_arg,
+        cache_dir_arg,
+        home_dir_arg,
+        // On Wayland, GDK needs GLES (EGL) for window surfaces — only disable vulkan
+        "GDK_DISABLE=vulkan",
+        // Block dbus to prevent GApplication single-instance detection
+        "DBUS_SESSION_BUS_ADDRESS=disabled:",
+        "NO_AT_BRIDGE=1",
+        "cage",
+        "--",
+        seance_bin,
+    });
+
     const child = try std.process.spawn(io.get(), .{
-        .argv = &.{
-            "env",
-            "WLR_BACKENDS=headless",
-            xdg_config_arg,
-            run_dir_arg,
-            cache_dir_arg,
-            home_dir_arg,
-            // On Wayland, GDK needs GLES (EGL) for window surfaces — only disable vulkan
-            "GDK_DISABLE=vulkan",
-            // Block dbus to prevent GApplication single-instance detection
-            "DBUS_SESSION_BUS_ADDRESS=disabled:",
-            "NO_AT_BRIDGE=1",
-            "cage",
-            "--",
-            seance_bin,
-        },
+        .argv = argv.items,
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .inherit,
@@ -459,6 +1034,7 @@ fn spawnSeanceX11(
     home_dir: []const u8,
     run_dir: []const u8,
     cache_dir: []const u8,
+    extra_env: []const []const u8,
 ) !posix.pid_t {
     const display_arg = try std.fmt.allocPrint(alloc, "DISPLAY={s}", .{display});
     const xdg_config_arg = try std.fmt.allocPrint(alloc, "XDG_CONFIG_HOME={s}", .{xdg_config});
@@ -466,11 +1042,12 @@ fn spawnSeanceX11(
     const cache_dir_arg = try std.fmt.allocPrint(alloc, "XDG_CACHE_HOME={s}", .{cache_dir});
     const home_dir_arg = try std.fmt.allocPrint(alloc, "HOME={s}", .{home_dir});
 
-    const child = try std.process.spawn(io.get(), .{ .argv = &.{
-        "env",
-        display_arg,
-        "GDK_BACKEND=x11",
-        "LIBGL_ALWAYS_SOFTWARE=1",
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(alloc, &.{"env"});
+    try argv.appendSlice(alloc, &scrub_env_args);
+    try argv.appendSlice(alloc, &.{ display_arg, "GDK_BACKEND=x11", "LIBGL_ALWAYS_SOFTWARE=1" });
+    try argv.appendSlice(alloc, extra_env);
+    try argv.appendSlice(alloc, &.{
         xdg_config_arg,
         run_dir_arg,
         cache_dir_arg,
@@ -479,7 +1056,9 @@ fn spawnSeanceX11(
         "NO_AT_BRIDGE=1",
         "DBUS_SESSION_BUS_ADDRESS=disabled:",
         seance_bin,
-    }, .stdin = .ignore, .stdout = .ignore, .stderr = .inherit });
+    });
+
+    const child = try std.process.spawn(io.get(), .{ .argv = argv.items, .stdin = .ignore, .stdout = .ignore, .stderr = .inherit });
     return child.id.?;
 }
 
@@ -487,6 +1066,34 @@ fn killProcess(pid: posix.pid_t) void {
     posix.kill(pid, posix.SIG.TERM) catch {};
     posix.waitpid(pid, 0);
 }
+
+/// Scrub terminal-identity vars a harness seance must NEVER inherit from
+/// the developer's own shell (which is itself a seance/zmx session when
+/// e2e runs interactively): a leaked GHOSTTY_RESOURCES_DIR breaks the
+/// wrapper-resources chain (seance shell integration never loads) and a
+/// leaked ZMX_SESSION turns `zmx attach` into a session switch.
+const scrub_env_args = [_][]const u8{
+    "-u", "GHOSTTY_RESOURCES_DIR",
+    "-u", "GHOSTTY_BASH_ENV",
+    "-u", "GHOSTTY_BASH_INJECT",
+    "-u", "GHOSTTY_SHELL_FEATURES",
+    "-u", "ZMX_SESSION",
+    "-u", "ZMX_SESSION_PREFIX",
+    "-u", "SEANCE_SOCKET_PATH",
+    "-u", "SEANCE_SHELL_INTEGRATION_DIR",
+    "-u", "SEANCE_BIN_DIR",
+    "-u", "SEANCE_WORKSPACE_ID",
+    "-u", "SEANCE_SURFACE_ID",
+    "-u", "SEANCE_PANE_GROUP_ID",
+    "-u", "SEANCE_PANEL_ID",
+    "-u", "SEANCE_PANE_UUID",
+    "-u", "SEANCE_TAB_UUID",
+    "-u", "SEANCE_ZMX_ATTACH",
+    "-u", "SEANCE_PORT",
+    "-u", "SEANCE_PORT_END",
+    "-u", "SEANCE_PORT_RANGE",
+    "-u", "SEANCE_RESTORE_SCROLLBACK_FILE",
+};
 
 fn mkdirRecursive(path: []const u8) !void {
     var i: usize = 1;
@@ -513,6 +1120,158 @@ fn findFreeDisplay(alloc: Allocator) ![]const u8 {
         };
     }
     return error.NoFreeDisplay;
+}
+
+/// Write a mock `zmx` into the harness HOME that records every invocation
+/// to $ZMX_MOCK_LOG and keeps per-session state under
+/// $XDG_RUNTIME_DIR/zmx: `attach` creates the "socket" file and records
+/// its own pid (the exec'd client inherits it), `kill --force` removes
+/// both, `list` prints real-shaped lines with clients=1 iff the recorded
+/// pid is still alive. No real zmx daemon is ever contacted.
+fn createMockZmx(alloc: Allocator, home_dir: []const u8) !void {
+    const bin_dir = try std.fmt.allocPrint(alloc, "{s}/bin", .{home_dir});
+    try mkdirRecursive(bin_dir);
+    const script_path = try std.fmt.allocPrint(alloc, "{s}/zmx", .{bin_dir});
+
+    const script =
+        \\#!/bin/sh
+        \\log="${ZMX_MOCK_LOG:-$HOME/zmx-mock.log}"
+        \\printf 'zmx %s\n' "$*" >> "$log"
+        \\sockdir="${XDG_RUNTIME_DIR:-/tmp}/zmx"
+        \\case "$1" in
+        \\attach)
+        \\    shift
+        \\    name=""
+        \\    for a in "$@"; do case "$a" in seance-*) name="$a"; break;; esac; done
+        \\    found=0; rest=""
+        \\    for a in "$@"; do
+        \\        [ "$found" = "1" ] && rest="$rest $a"
+        \\        [ "$a" = "$name" ] && found=1
+        \\    done
+        \\    if [ -n "$name" ]; then
+        \\        mkdir -p "$sockdir"
+        \\        echo $$ > "$sockdir/$name.pid"
+        \\        : > "$sockdir/$name"
+        \\    fi
+        \\    if [ -n "$name" ] && [ -n "$rest" ]; then
+        \\        ZMX_SESSION="$name" exec $rest
+        \\    fi
+        \\    exec sleep 30
+        \\    ;;
+        \\kill)
+        \\    shift
+        \\    for a in "$@"; do
+        \\        case "$a" in
+        \\        seance-*) rm -f "$sockdir/$a" "$sockdir/$a.pid";;
+        \\        esac
+        \\    done
+        \\    ;;
+        \\list)
+        \\    [ -d "$sockdir" ] || exit 0
+        \\    clients=0
+        \\    pid=0
+        \\    for f in "$sockdir"/seance-*; do
+        \\        case "$f" in *.pid) continue;; esac
+        \\        [ -e "$f" ] || continue
+        \\        name=$(basename "$f")
+        \\        u=${name#seance-}
+        \\        clients=0
+        \\        if [ -f "$f.pid" ]; then
+        \\            pid=$(cat "$f.pid")
+        \\            kill -0 "$pid" 2>/dev/null && clients=1
+        \\        fi
+        \\        printf '  name=%s\tpid=%s\tclients=%s\tcreated=0\tcwd=/mock\tcmd=bash --posix\tpane=%s\ttab=mock\n' "$name" "$pid" "$clients" "$u"
+        \\    done
+        \\    ;;
+        \\esac
+        \\exit 0
+        \\
+    ;
+
+    const file = try std.Io.Dir.createFileAbsolute(io.get(), script_path, .{});
+    var buf: [4096]u8 = undefined;
+    var w = file.writer(io.get(), &buf);
+    try w.interface.writeAll(script);
+    try w.interface.flush();
+
+    posix.fchmod(file.handle, 0o755) catch |e| {
+        file.close(io.get());
+        std.debug.print("e2e: chmod mock zmx failed: {}\n", .{e});
+        return e;
+    };
+    file.close(io.get());
+}
+
+/// Read up to 64 KB of a file; null if missing/unreadable.
+fn readFileBuf(path: []const u8, buf: []u8) ?[]const u8 {
+    const file = std.Io.Dir.openFileAbsolute(io.get(), path, .{}) catch return null;
+    defer file.close(io.get());
+    const n = io.readAll(file, buf) catch 0;
+    return buf[0..n];
+}
+
+/// Poll the mock-zmx log until it contains `needle`.
+fn waitForMockLog(h: *Harness, needle: []const u8) TestError!void {
+    var buf: [65536]u8 = undefined;
+    var elapsed: u64 = 0;
+    while (elapsed < 20_000) {
+        if (readFileBuf(h.mock_log, &buf)) |content| {
+            if (std.mem.indexOf(u8, content, needle) != null) return;
+        }
+        io.sleep(POLL_SLEEP_MS * std.time.ns_per_ms);
+        elapsed += POLL_SLEEP_MS;
+    }
+    std.debug.print("  log {s} missing: {s}\n", .{ h.mock_log, needle });
+    return TestError.Timeout;
+}
+
+/// Assert the mock-zmx log does NOT contain `needle` (poll a grace window
+/// so an in-flight kill would still be caught).
+fn expectNoMockLog(h: *Harness, needle: []const u8) TestError!void {
+    var buf: [65536]u8 = undefined;
+    var elapsed: u64 = 0;
+    while (elapsed < 1_500) {
+        if (readFileBuf(h.mock_log, &buf)) |content| {
+            if (std.mem.indexOf(u8, content, needle) != null) {
+                std.debug.print("  unexpected mock entry: {s}\n", .{needle});
+                return TestError.AssertionFailed;
+            }
+        }
+        io.sleep(POLL_SLEEP_MS * std.time.ns_per_ms);
+        elapsed += POLL_SLEEP_MS;
+    }
+}
+
+const POLL_SLEEP_MS = 100;
+
+/// All pane UUIDs currently present in system.tree (surfaces carry the
+/// fork's persisted per-terminal `pane_uuid`).
+fn treePaneUuids(h: *Harness, out: *std.ArrayList([]const u8)) TestError!void {
+    const result = try h.callOk("system.tree", null);
+    if (result != .object) return TestError.AssertionFailed;
+    const windows_val = result.object.get("windows") orelse return TestError.AssertionFailed;
+    if (windows_val != .array) return TestError.AssertionFailed;
+    for (windows_val.array.items) |win| {
+        if (win != .object) continue;
+        const ws_arr = win.object.get("workspaces") orelse continue;
+        if (ws_arr != .array) continue;
+        for (ws_arr.array.items) |ws| {
+            if (ws != .object) continue;
+            const groups = ws.object.get("pane_groups") orelse continue;
+            if (groups != .array) continue;
+            for (groups.array.items) |grp| {
+                if (grp != .object) continue;
+                const surfaces = grp.object.get("surfaces") orelse continue;
+                if (surfaces != .array) continue;
+                for (surfaces.array.items) |s| {
+                    if (s != .object) continue;
+                    const pu = s.object.get("pane_uuid") orelse continue;
+                    if (pu != .string) continue;
+                    out.append(h.alloc, pu.string) catch return TestError.Unexpected;
+                }
+            }
+        }
+    }
 }
 
 // ── Test cases ─────────────────────────────────────────────────────────

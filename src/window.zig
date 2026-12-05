@@ -9,6 +9,7 @@ const Sidebar = sidebar_mod.Sidebar;
 const vtab_mod = @import("vertical_tab_bar.zig");
 const ContextAction = sidebar_mod.ContextAction;
 const Panel = @import("panel.zig").Panel;
+const PaneGroup = @import("pane_group.zig").PaneGroup;
 const git_info = @import("git_info.zig");
 const notification = @import("notification.zig");
 const notification_panel = @import("notification_panel.zig");
@@ -20,6 +21,8 @@ const blur = @import("blur.zig");
 const kde_decoration = @import("kde_decoration.zig");
 const port_scan = @import("port_scan.zig");
 const session_mod = @import("session.zig");
+const close_history = @import("close_history.zig");
+const uuid = @import("uuid.zig");
 
 /// Window decoration currently in effect for a single window.  Derived from
 /// config.decoration_mode plus environment (is_gnome) plus platform
@@ -101,6 +104,10 @@ pub const WindowState = struct {
     port_scan_in_flight: bool = false,
     destroyed: bool = false,
     next_port_ordinal: u32 = 0,
+    /// Process-unique window id, recorded in close-history entries so an
+    /// undo can re-attach a tab/pane to the window it was closed in
+    /// (falls back to the active window when that one is gone).
+    id: u64 = 0,
 
     // Chrome state, tracked so applyDecorationMode can rebuild at runtime.
     // banner_box is the stable content subtree (banner + toast + overlay + hbox)
@@ -237,9 +244,289 @@ pub const WindowState = struct {
         self.selectWorkspace(target_idx);
     }
 
+    /// Environment key/value pair for spawnBash.
+    const EnvKv = struct { name: [*:0]const u8, value: [*:0]const u8 };
+
+    /// Run a shell command line via `bash -c` with extra env vars applied
+    /// on top of the process environment. Detached spawn; never blocks the
+    /// UI; failures are logged only.
+    fn spawnBash(label: [*:0]const u8, cmd: []const u8, envs: []const EnvKv) void {
+        if (cmd.len == 0) return;
+
+        var cmd_buf: [1025:0]u8 = undefined;
+        if (cmd.len >= cmd_buf.len) {
+            std.log.warn("spawn: {s} command too long", .{label});
+            return;
+        }
+        @memcpy(cmd_buf[0..cmd.len], cmd);
+        cmd_buf[cmd.len] = 0;
+
+        var envp = c.g_get_environ();
+        for (envs) |kv| envp = c.g_environ_setenv(envp, kv.name, kv.value, 1);
+
+        var argv = [_:null]?[*:0]const u8{ "bash", "-c", &cmd_buf, null };
+        const ok = c.g_spawn_async(null, @ptrCast(&argv), envp, c.G_SPAWN_SEARCH_PATH, null, null, null, null);
+        c.g_strfreev(envp);
+        if (ok == 0) std.log.warn("spawn: failed to spawn {s} command", .{label});
+    }
+
+    /// Set for the duration of a zmx kill-close cascade (zmx_close_pane /
+    /// zmx_close_tab, or a socket close with zmx_kill=true): the close
+    /// paths in scope then DESTROY the sessions they close, instead of
+    /// the default keep + record-history. Window closes never enter kill
+    /// mode; orphan cleanup is the sweep's job.
+    var zmx_kill_mode = false;
+
+    pub fn setZmxKillMode(on: bool) void {
+        zmx_kill_mode = on;
+    }
+
+    pub fn zmxKillMode() bool {
+        return zmx_kill_mode;
+    }
+
+    /// Destroy the zmx sessions of the given terminals (space-separated
+    /// UUID list; corrupt tokens dropped). Reached ONLY from explicit kill
+    /// paths: kill-close keybinds/params, the kill-unattached sweep, and
+    /// quit-and-kill-all. Plain closes never call this; a normal whole-app
+    /// quit kills nothing so the next seance launch re-attaches.
+    pub fn killZmxSessions(uuids: []const u8) void {
+        const zmx_mod = @import("zmx.zig");
+        const cfg = config_mod.get();
+        if (!cfg.zmx_attach) return;
+        if (uuids.len == 0) return;
+
+        var norm_buf: [16384]u8 = undefined;
+        const norm = zmx_mod.normalizeUuidList(uuids, &norm_buf) orelse return;
+        if (norm.len == 0) return;
+
+        var norm_z: [16385:0]u8 = undefined;
+        @memcpy(norm_z[0..norm.len], norm);
+        norm_z[norm.len] = 0;
+
+        const envs = [_]EnvKv{.{ .name = "SEANCE_PANE_UUIDS", .value = &norm_z }};
+        spawnBash("zmx-kill", zmx_mod.kill_cmd_env, &envs);
+    }
+
+    /// Space-separated UUIDs of every terminal session in a window
+    /// (close-history session list). There is deliberately NO window-close
+    /// kill variant: closing windows always detaches + records, and
+    /// orphan cleanup is the kill-unattached sweep's job
+    /// (zmx_kill_unattached).
+    pub fn collectZmxUuidsOfWindow(win: *WindowState, buf: []u8) []const u8 {
+        var pos: usize = 0;
+        for (win.workspaces.items) |ws| {
+            const s = ws.collectPaneUuids(buf[pos..]);
+            pos += s.len;
+            if (pos < buf.len and s.len > 0) {
+                buf[pos] = ' ';
+                pos += 1;
+            }
+        }
+        return buf[0..pos];
+    }
+
+    /// The single close chokepoint every explicit close path funnels
+    /// through once the doomed item is captured but before it is gone:
+    /// kill mode destroys the sessions; the default keeps them alive and
+    /// records the revive snapshot in the close history (only closes that
+    /// can actually revive zmx get recorded — record() self-checks).
+    /// Either way the unattached count needs a refresh scan.
+    pub fn zmxTargetClosed(
+        self: *WindowState,
+        kind: close_history.Kind,
+        tab_uuid: ?[uuid.len]u8,
+        index: usize,
+        col_width: f64,
+        col_tabbed: bool,
+        uuids: []const u8,
+        snapshot: ?[]const u8,
+    ) void {
+        const cfg = config_mod.get();
+        if (!cfg.zmx_attach) return;
+        if (zmx_kill_mode) {
+            killZmxSessions(uuids);
+        } else if (snapshot) |snap| {
+            close_history.record(.{
+                .kind = kind,
+                .window_id = self.id,
+                .tab_uuid = tab_uuid,
+                .index = index,
+                .col_width = col_width,
+                .col_tabbed = col_tabbed,
+                .sessions = uuids,
+                .json = snap,
+            });
+        }
+        close_history.recheckAfterClose();
+    }
+
+    /// Column context recorded with a doomed terminal (index/width/mode)
+    /// so undo can put the split back where it was.
+    const PaneCtx = struct {
+        col_index: usize = 0,
+        col_width: f64 = 0,
+        col_tabbed: bool = false,
+
+        fn forGroup(ws: *Workspace, grp: ?*PaneGroup) PaneCtx {
+            const g = grp orelse return .{};
+            var ctx: PaneCtx = .{};
+            var live: usize = 0;
+            for (ws.columns.items) |*col| {
+                if (col.closing) continue;
+                var hit = false;
+                for (col.groups.items) |cg| {
+                    if (cg.id == g.id) hit = true;
+                }
+                if (hit) {
+                    ctx.col_index = live;
+                    ctx.col_width = col.target_width;
+                    ctx.col_tabbed = col.layout_mode == .tabbed;
+                    return ctx;
+                }
+                live += 1;
+            }
+            return ctx;
+        }
+    };
+
+    /// Whole-workspace capture taken BEFORE a pane close that is about to
+    /// cascade into the tab's death, so one undo restores the tab exactly
+    /// as it was — doomed pane included. Must live in ONE stack variable
+    /// (uuids slices into its own buffer; never copy the struct).
+    const WsPre = struct {
+        uuids_buf: [4096]u8 = undefined,
+        uuids: []const u8 = "",
+        json: ?[]u8 = null,
+
+        fn capture(self: *WsPre, alloc: std.mem.Allocator, ws: *Workspace, want_json: bool) void {
+            self.uuids = ws.collectPaneUuids(&self.uuids_buf);
+            if (want_json) self.json = session_mod.captureWorkspaceJson(alloc, ws);
+        }
+
+        fn deinit(self: *WsPre, alloc: std.mem.Allocator) void {
+            if (self.json) |j| alloc.free(j);
+            self.json = null;
+        }
+    };
+
+    /// Close one tab (stacked panel / column / whole workspace cascade)
+    /// in the focused group — the plain close: zmx sessions survive and
+    /// the doomed item lands in the close history.
+    pub fn closeTabFocused(self: *WindowState) void {
+        const ws = self.activeWorkspace() orelse return;
+        const cfg = config_mod.get();
+        const keep = cfg.zmx_attach and !zmx_kill_mode;
+
+        const grp = ws.focusedGroup();
+        var doomed_uuid: ?[uuid.len]u8 = null;
+        var panel_json: ?[]u8 = null;
+        defer if (panel_json) |j| self.alloc.free(j);
+        var ctx: PaneCtx = .{};
+        if (grp) |g| {
+            if (g.getActivePanel()) |p| {
+                if (p.asTerminal()) |tp| doomed_uuid = tp.pane_uuid;
+            }
+        }
+        // Capture the whole workspace before a close that takes the last
+        // pane with it, in BOTH modes: the keep path needs the full
+        // snapshot, the kill path needs the doomed UUIDs (the tab is gone
+        // by the time closeWorkspaceCap could collect them).
+        const will_empty_ws = cfg.zmx_attach and ws.willEmptyAfterPaneClose();
+        if (keep and !will_empty_ws) {
+            ctx = PaneCtx.forGroup(ws, grp);
+            if (grp) |g| {
+                if (g.getActivePanel()) |p| {
+                    const doomed = [1]Panel{p};
+                    panel_json = session_mod.captureColumnSnapshot(self.alloc, ws, ctx.col_width, ctx.col_tabbed, &doomed);
+                }
+            }
+        }
+        var pre_buf: WsPre = .{};
+        var have_pre = false;
+        if (will_empty_ws) {
+            pre_buf.capture(self.alloc, ws, keep);
+            have_pre = true;
+        }
+        defer if (have_pre) pre_buf.deinit(self.alloc);
+
+        const ws_empty = ws.closeTabInFocusedGroup();
+
+        if (ws_empty) {
+            if (have_pre) {
+                self.closeWorkspaceCap(self.active_workspace, &pre_buf);
+            } else {
+                self.closeWorkspace(self.active_workspace);
+            }
+        } else if (doomed_uuid) |u| {
+            if (u[0] != 0) {
+                self.zmxTargetClosed(.pane, ws.tab_uuid, ctx.col_index, ctx.col_width, ctx.col_tabbed, u[0..], panel_json);
+            }
+        }
+    }
+
+    /// ctrl+shift-w's kill twin: same close, sessions destroyed instead
+    /// of kept+recorded.
+    pub fn zmxCloseTabFocused(self: *WindowState) void {
+        zmx_kill_mode = true;
+        defer zmx_kill_mode = false;
+        self.closeTabFocused();
+    }
+
+    /// Kill twin of close_pane (ctrl+shift-x).
+    pub fn zmxClosePaneFocused(self: *WindowState) void {
+        zmx_kill_mode = true;
+        defer zmx_kill_mode = false;
+        self.closeFocusedPane();
+    }
+
+    /// "Undo Tab Close (zmx)": revive the most recently closed item
+    /// (pane, tab or window) from the close history, in reverse order of
+    /// closing. Its shells re-attach to the still-alive zmx sessions.
+    pub fn zmxUndoClose(_: *WindowState) void {
+        if (!config_mod.get().zmx_attach) return;
+        _ = close_history.undoLast();
+    }
+
+    /// "Kill Unattached zmx Sessions" (Ctrl+Shift+Alt+K, joining the
+    /// kill-close family): sweep every detached (clients=0) session whose
+    /// name starts with the seance- prefix. Foreign zmx sessions are never
+    /// touched — and sessions of panes that are currently OPEN are
+    /// excluded too (restored workspaces spawn their shell lazily, so
+    /// those sit detached until first shown).
+    pub fn zmxKillUnattached(_: *WindowState) void {
+        if (!config_mod.get().zmx_attach) return;
+        close_history.killUnattached();
+    }
+
     pub fn closeWorkspace(self: *WindowState, index: usize) void {
+        self.closeWorkspaceCap(index, null);
+    }
+
+    /// `pre` (set by the pane-close dispatchers when the doomed pane
+    /// takes the whole workspace with it) supplies the snapshot + UUID
+    /// list captured BEFORE that pane was removed, so the close-history
+    /// tab entry still contains it and ONE undo restores the full tab.
+    fn closeWorkspaceCap(self: *WindowState, index: usize, pre: ?*WsPre) void {
         if (index >= self.workspaces.items.len) return;
         const ws = self.workspaces.items[index];
+
+        const cfg = config_mod.get();
+        const keep = cfg.zmx_attach and !zmx_kill_mode;
+        const tab_id = ws.tab_uuid;
+
+        // Collect pane UUIDs space-separated before teardown (the doomed
+        // sessions to kill, or the live ids to record).
+        var pu_buf: [4096]u8 = undefined;
+        var uuids: []const u8 = "";
+        var ws_json: ?[]u8 = null;
+        if (pre) |p| {
+            uuids = p.uuids;
+            ws_json = p.json;
+        } else {
+            uuids = ws.collectPaneUuids(&pu_buf);
+            if (keep) ws_json = session_mod.captureWorkspaceJson(self.alloc, ws);
+        }
 
         // Clear workspace history if it points to the closing workspace
         if (self.last_workspace_id) |lid| {
@@ -276,6 +563,16 @@ pub const WindowState = struct {
                 self.active_workspace -= 1;
             }
             self.sidebar.setActive(self.active_workspace);
+        }
+
+        // Explicit tab close: default keeps every terminal session this
+        // tab owned alive and records the snapshot; kill mode kills them.
+        self.zmxTargetClosed(.tab, tab_id, index, 0, false, uuids, ws_json);
+
+        // json from the pre-capture was already handed off (record()
+        // duplicates it); free the owned buffer for internal captures.
+        if (pre == null) {
+            if (ws_json) |j| self.alloc.free(j);
         }
     }
 
@@ -364,19 +661,60 @@ pub const WindowState = struct {
 
     pub fn closeFocusedPane(self: *WindowState) void {
         const ws = self.activeWorkspace() orelse return;
-        // Capture the focused pane's ID before it is destroyed
-        const pane_id: ?u64 = if (ws.focusedGroup()) |fg|
-            if (fg.getActivePanel()) |p| p.getId() else null
-        else
-            null;
+        const cfg = config_mod.get();
+        const keep = cfg.zmx_attach and !zmx_kill_mode;
+
+        // Capture the focused pane's ID, its zmx session UUID and (when
+        // the close is about to keep it alive) its revive snapshot — all
+        // BEFORE it is destroyed. The cascade below (closeWorkspaceCap)
+        // collects the tab's pane UUIDs only AFTER ws.closeFocusedPane()
+        // has already removed this pane, so without the pre-captures the
+        // closed terminal would leak (kill path) or be missing from the
+        // undo snapshot (keep path).
+        const fg = ws.focusedGroup();
+        const active_panel = if (fg) |g| g.getActivePanel() else null;
+        const pane_id: ?u64 = if (active_panel) |p| p.getId() else null;
+        var closed_uuid: ?[uuid.len]u8 = null;
+        if (active_panel) |p| {
+            if (p.asTerminal()) |tp| closed_uuid = tp.pane_uuid;
+        }
+
+        const will_empty_ws = cfg.zmx_attach and ws.willEmptyAfterPaneClose();
+        var panel_json: ?[]u8 = null;
+        defer if (panel_json) |j| self.alloc.free(j);
+        var ctx: PaneCtx = .{};
+        if (keep and !will_empty_ws) {
+            if (active_panel) |p| {
+                ctx = PaneCtx.forGroup(ws, fg);
+                const doomed = [1]Panel{p};
+                panel_json = session_mod.captureColumnSnapshot(self.alloc, ws, ctx.col_width, ctx.col_tabbed, &doomed);
+            }
+        }
+        var pre_buf: WsPre = .{};
+        var have_pre = false;
+        if (will_empty_ws) {
+            pre_buf.capture(self.alloc, ws, keep);
+            have_pre = true;
+        }
+        defer if (have_pre) pre_buf.deinit(self.alloc);
+
         const ws_empty = ws.closeFocusedPane();
         // Purge notifications for the closed pane
         if (pane_id) |pid| {
             _ = self.notif_center.store.removeForPane(pid);
         }
         if (ws_empty) {
-            self.closeWorkspace(self.active_workspace);
+            if (have_pre) {
+                self.closeWorkspaceCap(self.active_workspace, &pre_buf);
+            } else {
+                self.closeWorkspace(self.active_workspace);
+            }
         } else {
+            if (closed_uuid) |u| {
+                if (u[0] != 0) {
+                    self.zmxTargetClosed(.pane, ws.tab_uuid, ctx.col_index, ctx.col_width, ctx.col_tabbed, u[0..], panel_json);
+                }
+            }
             self.sidebar.refresh();
         }
     }
@@ -406,6 +744,47 @@ pub const WindowState = struct {
         for (self.workspaces.items, 0..) |ws, ws_idx| {
             const grp = ws.findGroupContainingPane(pane_id) orelse continue;
 
+            const cfg = config_mod.get();
+            const keep = cfg.zmx_attach and !zmx_kill_mode;
+
+            // Capture the doomed terminal's UUID (+ revive snapshot and
+            // column context) before anything is destroyed. This covers
+            // closes that never cascade into closeWorkspace (a split or a
+            // stacked panel closed inside a still-live tab); when the last
+            // pane goes the cascade below takes the merged snapshot, and
+            // zmx kill --force keeps any overlap harmless.
+            var doomed_uuid: ?[uuid.len]u8 = null;
+            var doomed_panel: ?Panel = null;
+            for (grp.panels.items) |panel| {
+                const tp = panel.asTerminal() orelse continue;
+                if (tp.id == pane_id) {
+                    doomed_uuid = tp.pane_uuid;
+                    doomed_panel = panel;
+                    break;
+                }
+            }
+
+            const will_empty_ws = cfg.zmx_attach and
+                grp.panels.items.len == 1 and ws.liveColumnCount() == 1;
+
+            var panel_json: ?[]u8 = null;
+            defer if (panel_json) |j| self.alloc.free(j);
+            var ctx: PaneCtx = .{};
+            if (keep and !will_empty_ws) {
+                if (doomed_panel) |p| {
+                    ctx = PaneCtx.forGroup(ws, grp);
+                    const doomed = [1]Panel{p};
+                    panel_json = session_mod.captureColumnSnapshot(self.alloc, ws, ctx.col_width, ctx.col_tabbed, &doomed);
+                }
+            }
+            var pre_buf: WsPre = .{};
+            var have_pre = false;
+            if (will_empty_ws) {
+                pre_buf.capture(self.alloc, ws, keep);
+                have_pre = true;
+            }
+            defer if (have_pre) pre_buf.deinit(self.alloc);
+
             ws.clearPaneHistoryFor(pane_id);
 
             // Group has multiple panels — remove just this one
@@ -417,14 +796,28 @@ pub const WindowState = struct {
                     }
                 }
                 ws.applyLayout();
+                if (doomed_uuid) |u| {
+                    if (u[0] != 0) {
+                        self.zmxTargetClosed(.pane, ws.tab_uuid, ctx.col_index, ctx.col_width, ctx.col_tabbed, u[0..], panel_json);
+                    }
+                }
                 return;
             }
 
             // Single panel: remove the entire column
             const ws_empty = ws.removeColumnByGroupId(grp.id);
             if (ws_empty) {
-                self.closeWorkspace(ws_idx);
+                if (have_pre) {
+                    self.closeWorkspaceCap(ws_idx, &pre_buf);
+                } else {
+                    self.closeWorkspace(ws_idx);
+                }
             } else {
+                if (doomed_uuid) |u| {
+                    if (u[0] != 0) {
+                        self.zmxTargetClosed(.pane, ws.tab_uuid, ctx.col_index, ctx.col_width, ctx.col_tabbed, u[0..], panel_json);
+                    }
+                }
                 self.sidebar.refresh();
             }
             return;
@@ -820,12 +1213,23 @@ pub const WindowState = struct {
     /// warn about (multiple windows or multiple workspaces), shows a single
     /// quit confirmation dialog instead of doing it per-window.
     pub fn quitApp(self: *WindowState) void {
+        self.beginQuit(false);
+    }
+
+    /// Quit AND destroy every zmx session seance owns (attached or
+    /// detached) after the session snapshot is saved. The next launch
+    /// restores the layout but starts fresh shells.
+    pub fn quitAppKillZmx(self: *WindowState) void {
+        self.beginQuit(true);
+    }
+
+    fn beginQuit(self: *WindowState, kill_zmx: bool) void {
         const cfg = config_mod.get();
         if (!cfg.confirm_close_window or !hasInterestingState(self.window_manager)) {
-            triggerQuit(self.window_manager);
+            finishQuit(self.window_manager, kill_zmx);
             return;
         }
-        showQuitConfirmation(self);
+        showQuitConfirmation(self, kill_zmx);
     }
 
     pub fn renameTab(self: *WindowState) void {
@@ -1390,6 +1794,9 @@ fn onFolderChosen(dialog: *c.GtkDialog, response_id: c_int, data: c.gpointer) ca
 // Global window manager pointer (replaces old window_state)
 pub var window_manager: ?*WindowManager = null;
 
+/// Monotonic process-global window id source for WindowState.id.
+var next_window_id: u64 = 0;
+
 pub fn create(wm: *WindowManager) !*WindowState {
     const alloc = wm.allocator;
     const config = config_mod.load();
@@ -1408,6 +1815,7 @@ pub fn create(wm: *WindowManager) !*WindowState {
 
     // Initialize state
     const state = try alloc.create(WindowState);
+    next_window_id += 1;
     state.* = .{
         .workspaces = .empty,
         .content_stack = @ptrCast(content_stack),
@@ -1417,6 +1825,7 @@ pub fn create(wm: *WindowManager) !*WindowState {
         .sidebar = undefined,
         .window_manager = wm,
         .gtk_window = @ptrCast(window),
+        .id = next_window_id,
     };
 
     // Detect GNOME once and cache on state; the env var is stable for the
@@ -1707,34 +2116,61 @@ fn triggerQuit(wm: *WindowManager) void {
     c.g_application_quit(@as(*c.GApplication, @ptrCast(wm.app)));
 }
 
-fn showQuitConfirmation(state: *WindowState) void {
+fn finishQuit(wm: *WindowManager, kill_zmx: bool) void {
+    if (kill_zmx) @import("app.zig").kill_zmx_on_shutdown = true;
+    triggerQuit(wm);
+}
+
+const QuitDialogCtx = struct {
+    state: *WindowState,
+    kill_zmx: bool,
+};
+
+fn showQuitConfirmation(state: *WindowState, kill_zmx: bool) void {
     const wm = state.window_manager;
     const win_count = wm.windows.items.len;
     var ws_total: usize = 0;
     for (wm.windows.items) |w| ws_total += w.workspaces.items.len;
 
-    var msg_buf: [320:0]u8 = [_:0]u8{0} ** 320;
-    if (win_count > 1) {
+    var msg_buf: [384:0]u8 = [_:0]u8{0} ** 384;
+    if (kill_zmx) {
+        if (win_count > 1) {
+            _ = std.fmt.bufPrint(&msg_buf, "{d} windows and {d} workspaces will be saved. Every zmx session will be destroyed.", .{ win_count, ws_total }) catch {};
+        } else {
+            _ = std.fmt.bufPrint(&msg_buf, "{d} workspaces will be saved. Every zmx session will be destroyed.", .{ws_total}) catch {};
+        }
+    } else if (win_count > 1) {
         _ = std.fmt.bufPrint(&msg_buf, "{d} windows and {d} workspaces will be saved and restored next launch.", .{ win_count, ws_total }) catch {};
     } else {
         _ = std.fmt.bufPrint(&msg_buf, "{d} workspaces will be saved and restored next launch.", .{ws_total}) catch {};
     }
 
-    const dialog = c.adw_alert_dialog_new("Quit Seance?", &msg_buf);
+    const title: [*:0]const u8 = if (kill_zmx) "Quit and kill zmx sessions?" else "Quit Seance?";
+    const confirm_label: [*:0]const u8 = if (kill_zmx) "Quit and Kill" else "Quit";
+
+    const dialog = c.adw_alert_dialog_new(title, &msg_buf);
     c.adw_alert_dialog_add_response(@as(*c.AdwAlertDialog, @ptrCast(dialog)), "cancel", "Cancel");
-    c.adw_alert_dialog_add_response(@as(*c.AdwAlertDialog, @ptrCast(dialog)), "quit", "Quit");
+    c.adw_alert_dialog_add_response(@as(*c.AdwAlertDialog, @ptrCast(dialog)), "quit", confirm_label);
     c.adw_alert_dialog_set_response_appearance(@as(*c.AdwAlertDialog, @ptrCast(dialog)), "quit", c.ADW_RESPONSE_DESTRUCTIVE);
     c.adw_alert_dialog_set_default_response(@as(*c.AdwAlertDialog, @ptrCast(dialog)), "cancel");
     c.adw_alert_dialog_set_close_response(@as(*c.AdwAlertDialog, @ptrCast(dialog)), "cancel");
 
-    _ = c.g_signal_connect_data(@as(c.gpointer, @ptrCast(dialog)), "response", @as(c.GCallback, @ptrCast(&onQuitResponse)), @ptrCast(state), null, 0);
+    const ctx = state.alloc.create(QuitDialogCtx) catch {
+        finishQuit(wm, kill_zmx);
+        return;
+    };
+    ctx.* = .{ .state = state, .kill_zmx = kill_zmx };
+    _ = c.g_signal_connect_data(@as(c.gpointer, @ptrCast(dialog)), "response", @as(c.GCallback, @ptrCast(&onQuitResponse)), @ptrCast(ctx), null, 0);
     c.adw_dialog_present(@as(*c.AdwDialog, @ptrCast(dialog)), state.gtk_window);
 }
 
 fn onQuitResponse(_: *c.AdwAlertDialog, response: [*:0]const u8, data: c.gpointer) callconv(.c) void {
+    const ctx: *QuitDialogCtx = @ptrCast(@alignCast(data));
+    const state = ctx.state;
+    const kill_zmx = ctx.kill_zmx;
+    state.alloc.destroy(ctx);
     if (!std.mem.eql(u8, std.mem.sliceTo(response, 0), "quit")) return;
-    const state: *WindowState = @ptrCast(@alignCast(data));
-    triggerQuit(state.window_manager);
+    finishQuit(state.window_manager, kill_zmx);
 }
 
 fn onWindowFocusChanged(_: *c.GObject, _: ?*anyopaque, data: c.gpointer) callconv(.c) void {
@@ -2318,6 +2754,7 @@ fn loadThemeCss() void {
         \\.sidebar-ws-ports {{ font-size: 10px; opacity: 0.8; }}
         \\.sidebar-progress trough {{ min-height: 3px; border-radius: 1.5px; background-color: alpha(@window_fg_color, 0.2); }}
         \\.sidebar-progress progress {{ min-height: 3px; border-radius: 1.5px; background-color: {s}; }}
+        \\.sidebar-zmx-status {{ padding: 4px 6px; border-top: 1px solid alpha(@window_fg_color, 0.15); font-size: 10px; opacity: 0.8; }}
         \\.sidebar-footer {{ padding: 4px 6px; border-top: 1px solid alpha(@window_fg_color, 0.15); }}
         \\.sidebar-footer button {{ min-width: 28px; min-height: 28px; padding: 4px; border-radius: 6px; }}
         \\
@@ -2346,6 +2783,7 @@ fn loadThemeCss() void {
     w.print(
         \\.sidebar:backdrop .vtab-bar {{ filter: opacity(0.5); transition: filter 200ms ease-in-out; }}
         \\.sidebar:backdrop .sidebar-footer {{ filter: opacity(0.5); transition: filter 200ms ease-in-out; }}
+        \\.sidebar:backdrop .sidebar-zmx-status {{ filter: opacity(0.5); transition: filter 200ms ease-in-out; }}
         \\
     , .{}) catch return;
 

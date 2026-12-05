@@ -22,6 +22,7 @@ pub const Action = enum(u8) {
     // Tabs
     new_tab,
     close_tab,
+    zmx_close_tab,
     next_tab,
     prev_tab,
     tab_1,
@@ -37,6 +38,7 @@ pub const Action = enum(u8) {
     // Panes
     new_column,
     close_pane,
+    zmx_close_pane,
     focus_left,
     focus_right,
     focus_up,
@@ -75,6 +77,11 @@ pub const Action = enum(u8) {
     new_window,
     toggle_fullscreen,
     quit_app,
+    quit_app_kill_zmx,
+
+    // zmx close history / session cleanup
+    zmx_undo_close,
+    zmx_kill_unattached,
 
     // Command palette
     open_command_palette,
@@ -210,6 +217,10 @@ fn initDefaults() void {
     // Tabs
     set(.new_tab, .{ .key = c.GDK_KEY_T, .ctrl = true, .shift = true });
     set(.close_tab, .{ .key = c.GDK_KEY_W, .ctrl = true, .shift = true });
+    set(.zmx_close_tab, .{ .key = c.GDK_KEY_W, .ctrl = true, .shift = true, .alt = true });
+    set(.zmx_close_pane, .{ .key = c.GDK_KEY_X, .ctrl = true, .shift = true, .alt = true });
+    set(.zmx_undo_close, .{ .key = c.GDK_KEY_Z, .ctrl = true, .shift = true });
+    set(.zmx_kill_unattached, .{ .key = c.GDK_KEY_K, .ctrl = true, .shift = true, .alt = true });
     set(.next_tab, .{ .key = c.GDK_KEY_Tab, .ctrl = true });
     set(.prev_tab, .{ .key = c.GDK_KEY_Tab, .ctrl = true, .shift = true });
     set(.tab_1, .{ .key = c.GDK_KEY_1, .ctrl = true });
@@ -263,6 +274,7 @@ fn initDefaults() void {
     set(.new_window, .{ .key = c.GDK_KEY_N, .ctrl = true, .shift = true });
     set(.toggle_fullscreen, .{ .key = c.GDK_KEY_F11 });
     set(.quit_app, .{ .key = c.GDK_KEY_Q, .ctrl = true, .shift = true });
+    set(.quit_app_kill_zmx, .{ .key = c.GDK_KEY_Q, .ctrl = true, .shift = true, .alt = true });
 
     // Command palette
     set(.open_command_palette, .{ .key = c.GDK_KEY_P, .ctrl = true, .shift = true });
@@ -446,12 +458,11 @@ pub fn executeAction(action: Action, state: *Window.WindowState) c.gboolean {
         .new_tab => {
             if (state.activeWorkspace()) |ws| ws.newTabInFocusedGroup() catch {};
         },
-        .close_tab => {
-            if (state.activeWorkspace()) |ws| {
-                const ws_empty = ws.closeTabInFocusedGroup();
-                if (ws_empty) state.closeWorkspace(state.active_workspace);
-            }
-        },
+        .close_tab => state.closeTabFocused(),
+        .zmx_close_tab => state.zmxCloseTabFocused(),
+        .zmx_close_pane => state.zmxClosePaneFocused(),
+        .zmx_undo_close => state.zmxUndoClose(),
+        .zmx_kill_unattached => state.zmxKillUnattached(),
         .next_tab => {
             if (state.activeWorkspace()) |ws| ws.nextTabInFocusedGroup();
         },
@@ -551,6 +562,7 @@ pub fn executeAction(action: Action, state: *Window.WindowState) c.gboolean {
         },
         .toggle_fullscreen => state.toggleFullscreen(),
         .quit_app => state.quitApp(),
+        .quit_app_kill_zmx => state.quitAppKillZmx(),
 
         // Command palette
         .open_command_palette => state.toggleCommandPalette(),
@@ -1042,4 +1054,42 @@ test "Keybind.matches: base_keyval fallback" {
 test "Keybind.matches: disabled binding never matches" {
     const kb = Keybind{ .key = c.GDK_KEY_v, .ctrl = true, .enabled = false };
     try std.testing.expect(!kb.matches(c.GDK_KEY_v, c.GDK_KEY_v, true, false, false));
+}
+
+test "defaults: zmx close/undo/sweep bindings" {
+    resetToDefaults();
+    var buf: [64]u8 = undefined;
+
+    var n = displayString(.zmx_close_pane, &buf);
+    try std.testing.expectEqualStrings("Ctrl+Shift+Alt+X", buf[0..n]);
+    n = displayString(.zmx_close_tab, &buf);
+    try std.testing.expectEqualStrings("Ctrl+Shift+Alt+W", buf[0..n]);
+    n = displayString(.zmx_undo_close, &buf);
+    try std.testing.expectEqualStrings("Ctrl+Shift+Z", buf[0..n]);
+    n = displayString(.zmx_kill_unattached, &buf);
+    try std.testing.expectEqualStrings("Ctrl+Shift+Alt+K", buf[0..n]);
+
+    // The zmx twins must not shadow their upstream plain-close chords.
+    n = displayString(.close_pane, &buf);
+    try std.testing.expectEqualStrings("Ctrl+Shift+X", buf[0..n]);
+    n = displayString(.close_tab, &buf);
+    try std.testing.expectEqualStrings("Ctrl+Shift+W", buf[0..n]);
+    resetToDefaults();
+}
+
+test "defaults: quit kill-all-zmx binding" {
+    resetToDefaults();
+    var buf: [64]u8 = undefined;
+
+    var n = displayString(.quit_app, &buf);
+    try std.testing.expectEqualStrings("Ctrl+Shift+Q", buf[0..n]);
+    n = displayString(.quit_app_kill_zmx, &buf);
+    try std.testing.expectEqualStrings("Ctrl+Shift+Alt+Q", buf[0..n]);
+
+    // Distinct chord: the destructive quit must not shadow plain quit.
+    const plain = bindings[@intFromEnum(Action.quit_app)];
+    const kill = bindings[@intFromEnum(Action.quit_app_kill_zmx)];
+    try std.testing.expect(!plain.matches(c.GDK_KEY_Q, c.GDK_KEY_Q, true, true, true));
+    try std.testing.expect(kill.matches(c.GDK_KEY_Q, c.GDK_KEY_Q, true, true, true));
+    resetToDefaults();
 }

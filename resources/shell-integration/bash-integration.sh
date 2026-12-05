@@ -9,6 +9,50 @@
 # Prepend seance bin dir to PATH (for claude wrapper, etc.)
 [[ -n "$SEANCE_BIN_DIR" && -d "$SEANCE_BIN_DIR" ]] && export PATH="$SEANCE_BIN_DIR:$PATH"
 
+# zmx: one persistent session per terminal, named by the pane UUID minted
+# by seance (SEANCE_PANE_UUID). The outer pane shell exec's into the attach
+# client; the session's own shell (ZMX_SESSION == this pane's session) falls
+# through and loads normally. Tabs/splits/windows never share a session:
+# every terminal mints its own UUID.
+#
+# ENV/GHOSTTY_BASH_INJECT must be re-exported for the session shell:
+# ghostty.bash UNSETS them while sourcing, and the zmx daemon captures the
+# environment at session creation — without the re-export the session's
+# bash boots bare (no rc files, no shell integration = degraded terminal).
+if [[ -n "${SEANCE_ZMX_ATTACH:-}" && -n "${SEANCE_PANE_UUID:-}" && -n "${GHOSTTY_RESOURCES_DIR:-}" && "${ZMX_SESSION:-}" != "seance-${SEANCE_PANE_UUID}" ]]; then
+    # The attach client's winsize at zmx INIT is what the daemon serializes
+    # the session snapshot at. Seance animates its restored layout for a
+    # while after shell startup (observed transients like 42x14 / 13x1 in
+    # the zmx daemon logs), so attaching immediately bakes a wrong width
+    # into the re-attached pane: the PTY self-heals via SIGWINCH a frame
+    # later, but the already-rendered snapshot never re-wraps — that's the
+    # "broken shapes / eaten prompt after quit->reopen" bug. Wait until the
+    # pane size stops changing before exec'ing the attach (3 consecutive
+    # equal reads ~20ms apart; hard cap ~800ms so a never-settling size
+    # still attaches at whatever it last reported).
+    if [[ -t 0 ]] && command -v stty >/dev/null 2>&1; then
+        _seance_prev="" _seance_same=0 _seance_i=0
+        while [ "$_seance_i" -lt 40 ]; do
+            _seance_cur=$(stty size 2>/dev/null) || break
+            if [ -n "$_seance_cur" ] && [ "$_seance_cur" = "$_seance_prev" ]; then
+                _seance_same=$((_seance_same + 1))
+                [ "$_seance_same" -ge 2 ] && break
+            else
+                _seance_same=0
+            fi
+            _seance_prev="$_seance_cur"
+            sleep 0.02 2>/dev/null || break
+            _seance_i=$((_seance_i + 1))
+        done
+        unset _seance_prev _seance_same _seance_i _seance_cur
+    fi
+    exec env -u ZMX_SESSION \
+        ENV="${GHOSTTY_RESOURCES_DIR}/shell-integration/bash/ghostty.bash" \
+        GHOSTTY_BASH_INJECT=1 \
+        zmx attach --labels "tab=${SEANCE_TAB_UUID:-none} pane=${SEANCE_PANE_UUID}" \
+        "seance-${SEANCE_PANE_UUID}" bash --posix
+fi
+
 # Restore scrollback from previous session (runs once at shell startup)
 _seance_restore_scrollback_once() {
     local path="${SEANCE_RESTORE_SCROLLBACK_FILE:-}"
@@ -101,6 +145,14 @@ _seance_bash_preexec_hook() {
 }
 
 _seance_prompt_command() {
+    # Inside a zmx session, re-heal the leader client's environment every
+    # prompt: after re-attaching following a seance restart, SEANCE_* ids
+    # (socket, surface, workspace) refer to the CURRENT windows, not the
+    # stale ones captured when the session was created.
+    if [[ -n "${SEANCE_ZMX_ATTACH:-}" && -n "${ZMX_SESSION:-}" ]]; then
+        eval "$(zmx print-env -s . 2>/dev/null)" 2>/dev/null || true
+    fi
+
     [[ -S "$SEANCE_SOCKET_PATH" ]] || return 0
     [[ -n "$SEANCE_PANE_GROUP_ID" ]] || return 0
     [[ -n "$SEANCE_PANEL_ID" ]] || return 0

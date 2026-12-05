@@ -6,6 +6,7 @@ const Pane = @import("pane.zig").Pane;
 const Panel = @import("panel.zig").Panel;
 const PaneGroup = @import("pane_group.zig").PaneGroup;
 const Workspace = @import("workspace.zig").Workspace;
+const uuid = @import("uuid.zig");
 const Allocator = std.mem.Allocator;
 
 pub const MAX_SCROLLBACK_LINES: usize = 4000;
@@ -82,6 +83,108 @@ fn writeMultiWindowJson(buf: *std.ArrayList(u8), alloc: Allocator, wm: anytype, 
     try w.writeAll("]}");
 }
 
+/// Serialize one window to an owned JSON object string (close history).
+pub fn captureWindowJson(alloc: Allocator, state: anytype, include_scrollback: bool) ?[]u8 {
+    var output: std.Io.Writer.Allocating = .init(alloc);
+    defer output.deinit();
+    writeWindowJson(&output.writer, state, include_scrollback) catch return null;
+    return output.toOwnedSlice() catch null;
+}
+
+/// Serialize one workspace to an owned JSON object string (close history).
+pub fn captureWorkspaceJson(alloc: Allocator, ws: *Workspace) ?[]u8 {
+    var output: std.Io.Writer.Allocating = .init(alloc);
+    defer output.deinit();
+    writeWorkspace(&output.writer, ws, false) catch return null;
+    return output.toOwnedSlice() catch null;
+}
+
+/// Close-history snapshot for a batch of doomed terminal panels plus the
+/// layout context they lived in:
+/// `{"col_width":..,"col_layout_mode":..,"layout":[[uuid,..],..],
+///   "col_index":N,"panel_index":M,"panels":[..]}`.
+/// `layout` is the whole workspace's ordered pane UUIDs per column, the
+/// anchor undo uses to put the panel/column back where it was. Pass
+/// `col_width` <= 0 when the column context is unknown.
+pub fn captureColumnSnapshot(alloc: Allocator, ws: *Workspace, col_width: f64, col_tabbed: bool, doomed: []const Panel) ?[]u8 {
+    var output: std.Io.Writer.Allocating = .init(alloc);
+    defer output.deinit();
+    const w = &output.writer;
+    w.writeAll("{") catch return null;
+    writeKvFloat(w, "col_width", col_width, true) catch return null;
+    if (col_width > 0) {
+        writeKvStr(w, "col_layout_mode", if (col_tabbed) "tabbed" else "stacked", false) catch return null;
+    }
+
+    const pos = doomedPosition(ws, doomed);
+    writeLayoutAnchors(w, ws) catch return null;
+    w.print(",\"col_index\":{d},\"panel_index\":{d}", .{ pos.col_index, pos.panel_index }) catch return null;
+
+    w.writeAll(",\"panels\":[") catch return null;
+    var first = true;
+    for (doomed) |panel| {
+        if (!first) {
+            w.writeByte(',') catch return null;
+        }
+        first = false;
+        writePanel(w, panel, false) catch return null;
+    }
+    w.writeAll("]}") catch return null;
+    return output.toOwnedSlice() catch null;
+}
+
+fn writeLayoutAnchors(w: anytype, ws: *Workspace) !void {
+    try w.writeAll(",\"layout\":[");
+    var first_col = true;
+    for (ws.columns.items) |*col| {
+        if (col.closing) continue;
+        if (!first_col) try w.writeByte(',');
+        first_col = false;
+        try w.writeByte('[');
+        var first_id = true;
+        for (col.groups.items) |grp| {
+            for (grp.panels.items) |panel| {
+                const pane = panel.asTerminal() orelse continue;
+                if (pane.pane_uuid[0] == 0) continue;
+                if (!first_id) try w.writeByte(',');
+                first_id = false;
+                try w.writeByte('"');
+                try w.writeAll(pane.pane_uuid[0..]);
+                try w.writeByte('"');
+            }
+        }
+        try w.writeByte(']');
+    }
+    try w.writeByte(']');
+}
+
+const DoomedPosition = struct { col_index: usize = 0, panel_index: usize = 0 };
+
+/// Locate the first doomed panel in the live workspace layout. Batches are
+/// always confined to one column by the close paths; the first match gives
+/// the column and the insertion slot around which the batch is restored.
+fn doomedPosition(ws: *Workspace, doomed: []const Panel) DoomedPosition {
+    var live_col: usize = 0;
+    for (ws.columns.items) |*col| {
+        if (col.closing) continue;
+        var panel_index: usize = 0;
+        for (col.groups.items) |grp| {
+            for (grp.panels.items) |panel| {
+                const pane = panel.asTerminal() orelse continue;
+                for (doomed) |d| {
+                    const dp = d.asTerminal() orelse continue;
+                    if (dp.id == pane.id) {
+                        return .{ .col_index = live_col, .panel_index = panel_index };
+                    }
+                }
+                panel_index += 1;
+            }
+        }
+        live_col += 1;
+    }
+    return .{};
+}
+
 fn writeWindowJson(w: anytype, state: anytype, include_scrollback: bool) !void {
     try w.writeAll("{");
     try writeKvBool(w, "sidebar_visible", state.sidebar_visible, true);
@@ -115,6 +218,8 @@ fn writeWorkspace(w: anytype, ws: *Workspace, include_scrollback: bool) !void {
     }
     try writeKvBool(w, "is_pinned", ws.is_pinned, false);
     try writeKvInt(w, "port_ordinal", @intCast(ws.port_ordinal), false);
+    if (ws.tab_uuid[0] == 0) uuid.generate(&ws.tab_uuid);
+    try writeKvStr(w, "tab_uuid", ws.tab_uuid[0..], false);
     try writeKvFloat(w, "camera", ws.camera, false);
     try w.writeAll(",\"layout\":");
     try writeLayout(w, ws, include_scrollback);
@@ -170,6 +275,8 @@ fn writePanel(w: anytype, panel: Panel, include_scrollback: bool) !void {
             } else {
                 try writeKvNull(w, "cwd", false);
             }
+            if (pane.pane_uuid[0] == 0) uuid.generate(&pane.pane_uuid);
+            try writeKvStr(w, "pane_uuid", pane.pane_uuid[0..], false);
             if (pane.custom_title_len > 0) {
                 try writeKvStr(w, "custom_title", pane.custom_title[0..pane.custom_title_len], false);
             }
@@ -542,52 +649,109 @@ fn restoreFromJsonAll(wm: anytype, root: std.json.Value) bool {
 
     var restored_count: usize = 0;
     for (win_array.items) |win_val| {
-        const win_obj = switch (win_val) {
-            .object => |o| o,
-            else => continue,
-        };
-
-        const state = Window.create(wm) catch continue;
-        wm.windows.append(wm.allocator, state) catch continue;
-        wm.active_window = state;
-
-        // Restore window dimensions. Ignore corrupt values so a bad session
-        // file doesn't crash startup via an out-of-range @intCast.
-        if (jsonInt(win_obj, "width")) |w| {
-            if (jsonInt(win_obj, "height")) |h| {
-                if (w > 0 and h > 0 and w <= 16384 and h <= 16384) {
-                    c.gtk_window_set_default_size(
-                        @as(*c.GtkWindow, @ptrCast(state.gtk_window)),
-                        @intCast(w),
-                        @intCast(h),
-                    );
-                }
-            }
-        }
-
-        if (restoreWindowContent(state, win_obj)) {
-            c.gtk_window_present(@as(*c.GtkWindow, @ptrCast(state.gtk_window)));
-            restored_count += 1;
-        } else {
-            // Failed to restore — remove phantom window from list.
-            // Mark destroyed first so onCloseRequest won't re-enter closeWindow.
-            state.destroyed = true;
-            for (wm.windows.items, 0..) |w, wi| {
-                if (w == state) {
-                    _ = wm.windows.orderedRemove(wi);
-                    break;
-                }
-            }
-            c.gtk_window_destroy(@as(*c.GtkWindow, @ptrCast(state.gtk_window)));
-            wm.active_window = if (wm.windows.items.len > 0) wm.windows.items[wm.windows.items.len - 1] else null;
-        }
+        if (reviveWindowJson(wm, win_val, false)) restored_count += 1;
     }
 
     return restored_count > 0;
 }
 
+/// Recreate a window from a saved (or close-history) window object. With
+/// `force` the persisted pane/tab UUIDs are re-adopted even if this
+/// process issued them before — the undo/revive case, where the previous
+/// owner was destroyed and the id must survive so the shell re-attaches
+/// to the SAME zmx session.
+pub fn reviveWindowJson(wm: anytype, win_val: std.json.Value, force: bool) bool {
+    const obj = switch (win_val) {
+        .object => |o| o,
+        else => return false,
+    };
+
+    const state = Window.create(wm) catch return false;
+    wm.windows.append(wm.allocator, state) catch {
+        state.destroyed = true;
+        c.gtk_window_destroy(@as(*c.GtkWindow, @ptrCast(state.gtk_window)));
+        return false;
+    };
+    wm.active_window = state;
+
+    // Restore window dimensions. Ignore corrupt values so a bad session
+    // file doesn't crash startup via an out-of-range @intCast.
+    if (jsonInt(obj, "width")) |w| {
+        if (jsonInt(obj, "height")) |h| {
+            if (w > 0 and h > 0 and w <= 16384 and h <= 16384) {
+                c.gtk_window_set_default_size(
+                    @as(*c.GtkWindow, @ptrCast(state.gtk_window)),
+                    @intCast(w),
+                    @intCast(h),
+                );
+            }
+        }
+    }
+
+    if (restoreWindowContent(state, obj, force)) {
+        c.gtk_window_present(@as(*c.GtkWindow, @ptrCast(state.gtk_window)));
+        return true;
+    }
+
+    // Failed to restore — remove phantom window from list.
+    // Mark destroyed first so onCloseRequest won't re-enter closeWindow.
+    state.destroyed = true;
+    for (wm.windows.items, 0..) |w, wi| {
+        if (w == state) {
+            _ = wm.windows.orderedRemove(wi);
+            break;
+        }
+    }
+    c.gtk_window_destroy(@as(*c.GtkWindow, @ptrCast(state.gtk_window)));
+    wm.active_window = if (wm.windows.items.len > 0) wm.windows.items[wm.windows.items.len - 1] else null;
+    return false;
+}
+
+/// Close-history undo: recreate a workspace (tab) inside a live window at
+/// (or nearest to) its recorded index.
+pub fn reviveWorkspaceInto(state: *WindowState, ws_val: std.json.Value, index: usize) bool {
+    if (!restoreWorkspace(state, ws_val, true)) return false;
+    const last = state.workspaces.items.len - 1;
+    const target = @min(index, last);
+    if (target != last) {
+        const ws = state.workspaces.items[last];
+        _ = state.workspaces.orderedRemove(last);
+        state.workspaces.insert(state.alloc, target, ws) catch {
+            // Out of memory: at least keep the restored tab reachable.
+            state.workspaces.append(state.alloc, ws) catch {};
+        };
+    }
+    return true;
+}
+
+/// Close-history undo: re-add a doomed terminal panel to (the revived or
+/// existing) group. With `adopt_first` the group's already-spawned first
+/// panel (created by addColumn) is taken over instead of spawning another.
+pub fn reviveTerminalPanel(group: *PaneGroup, panel_val: std.json.Value, adopt_first: bool) ?*Pane {
+    const obj = switch (panel_val) {
+        .object => |o| o,
+        else => return null,
+    };
+    const panel_type = jsonStr(obj, "type") orelse return null;
+    if (!std.mem.eql(u8, panel_type, "terminal")) return null;
+
+    var panel: Panel = if (adopt_first and group.panels.items.len > 0)
+        group.panels.items[0]
+    else blk: {
+        var panel_cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd = getTerminalPanelCwd(&panel_cwd_buf, obj);
+        const pane = group.newPanel(cwd) catch return null;
+        break :blk Panel{ .terminal = pane };
+    };
+
+    restorePaneUuid(panel, obj, true);
+    restorePanelCustomTitle(group, panel, obj);
+    restorePanelHeightWeight(panel, obj);
+    return panel.asTerminal();
+}
+
 /// Restore workspaces, sidebar visibility, etc. into a WindowState.
-fn restoreWindowContent(state: *WindowState, obj: std.json.ObjectMap) bool {
+fn restoreWindowContent(state: *WindowState, obj: std.json.ObjectMap, force: bool) bool {
     const ws_array = switch (obj.get("workspaces") orelse return false) {
         .array => |a| a,
         else => return false,
@@ -601,7 +765,7 @@ fn restoreWindowContent(state: *WindowState, obj: std.json.ObjectMap) bool {
 
     var restored_count: usize = 0;
     for (ws_array.items) |ws_val| {
-        if (restoreWorkspace(state, ws_val)) {
+        if (restoreWorkspace(state, ws_val, force)) {
             restored_count += 1;
         }
     }
@@ -635,7 +799,7 @@ fn restoreWindowContent(state: *WindowState, obj: std.json.ObjectMap) bool {
     return true;
 }
 
-fn restoreWorkspace(state: *WindowState, ws_val: std.json.Value) bool {
+fn restoreWorkspace(state: *WindowState, ws_val: std.json.Value, force: bool) bool {
     const obj = switch (ws_val) {
         .object => |o| o,
         else => return false,
@@ -649,11 +813,11 @@ fn restoreWorkspace(state: *WindowState, ws_val: std.json.Value) bool {
     const type_str = jsonStr(layout_obj, "type") orelse return false;
     if (!std.mem.eql(u8, type_str, "columns")) return false;
 
-    return restoreWorkspaceColumns(state, obj, layout_obj);
+    return restoreWorkspaceColumns(state, obj, layout_obj, force);
 }
 
 /// Restore column layout.
-fn restoreWorkspaceColumns(state: *WindowState, obj: std.json.ObjectMap, layout_obj: std.json.ObjectMap) bool {
+fn restoreWorkspaceColumns(state: *WindowState, obj: std.json.ObjectMap, layout_obj: std.json.ObjectMap, force: bool) bool {
     const Column = @import("column.zig").Column;
     const columns_array = switch (layout_obj.get("columns") orelse return false) {
         .array => |a| a,
@@ -697,7 +861,7 @@ fn restoreWorkspaceColumns(state: *WindowState, obj: std.json.ObjectMap, layout_
         return false;
     };
 
-    applyWorkspaceMetadata(ws, obj);
+    applyWorkspaceMetadata(ws, obj, force);
 
     // Restore first column (already created with workspace)
     if (ws.columns.items.len > 0) {
@@ -729,7 +893,7 @@ fn restoreWorkspaceColumns(state: *WindowState, obj: std.json.ObjectMap, layout_
                             else => null,
                         };
                         if (go) |grp_obj| {
-                            restoreGroupPanels(ws.columns.items[0].groups.items[0], grp_obj);
+                            restoreGroupPanels(ws.columns.items[0].groups.items[0], grp_obj, force);
                         }
                     }
                 }
@@ -784,7 +948,7 @@ fn restoreWorkspaceColumns(state: *WindowState, obj: std.json.ObjectMap, layout_
                 ws.columns.items[new_col_idx].stacked_anim = 0.0;
             }
         }
-        restoreGroupPanels(new_grp, grp_obj);
+        restoreGroupPanels(new_grp, grp_obj, force);
         // Same as above: exit stacked mode for tabbed columns.
         if (ws.columns.items[new_col_idx].layout_mode == .tabbed) {
             new_grp.exitStackedMode();
@@ -817,7 +981,7 @@ fn getFirstCwdFromGroupObj(obj: std.json.ObjectMap) ?[]const u8 {
     return jsonStr(first_panel, "cwd");
 }
 
-fn restoreGroupPanels(group: *PaneGroup, obj: std.json.ObjectMap) void {
+fn restoreGroupPanels(group: *PaneGroup, obj: std.json.ObjectMap, force: bool) void {
     const panels_array = switch (obj.get("panels") orelse return) {
         .array => |a| a,
         else => return,
@@ -831,6 +995,7 @@ fn restoreGroupPanels(group: *PaneGroup, obj: std.json.ObjectMap) void {
             else => null,
         };
         if (first_panel_obj) |fpo| {
+            restorePaneUuid(group.panels.items[0], fpo, force);
             restorePanelScrollback(group.panels.items[0], fpo);
             restorePanelCustomTitle(group, group.panels.items[0], fpo);
             restorePanelHeightWeight(group.panels.items[0], fpo);
@@ -849,6 +1014,7 @@ fn restoreGroupPanels(group: *PaneGroup, obj: std.json.ObjectMap) void {
             const cwd = getTerminalPanelCwd(&panel_cwd_buf, panel_obj);
             const pane = group.newPanel(cwd) catch continue;
             const panel = Panel{ .terminal = pane };
+            restorePaneUuid(panel, panel_obj, force);
             restorePanelScrollback(panel, panel_obj);
             restorePanelCustomTitle(group, panel, panel_obj);
             restorePanelHeightWeight(panel, panel_obj);
@@ -860,7 +1026,7 @@ fn restoreGroupPanels(group: *PaneGroup, obj: std.json.ObjectMap) void {
     group.switchToPanel(@min(active, if (group.panels.items.len > 0) group.panels.items.len - 1 else 0));
 }
 
-fn applyWorkspaceMetadata(ws: *Workspace, obj: std.json.ObjectMap) void {
+fn applyWorkspaceMetadata(ws: *Workspace, obj: std.json.ObjectMap, force: bool) void {
     if (jsonStr(obj, "title")) |t| ws.setTitle(t);
     if (jsonStr(obj, "custom_title")) |t| ws.setCustomTitle(t);
     if (jsonStr(obj, "custom_color")) |col| ws.setCustomColor(col);
@@ -870,6 +1036,21 @@ fn applyWorkspaceMetadata(ws: *Workspace, obj: std.json.ObjectMap) void {
     if (jsonInt(obj, "port_ordinal")) |ord| {
         const clamped = @min(@max(@as(i64, 0), ord), @as(i64, std.math.maxInt(u32)));
         ws.port_ordinal = @intCast(clamped);
+    }
+    if (jsonStr(obj, "tab_uuid")) |id| {
+        if (id.len == uuid.len) {
+            var candidate: [uuid.len]u8 = undefined;
+            @memcpy(candidate[0..], id[0..uuid.len]);
+            if (force) {
+                // Revive from close history: re-adopt the closed tab's own
+                // id so pane entries anchored to it keep matching.
+                uuid.force(&candidate);
+                ws.tab_uuid = candidate;
+            } else if (uuid.claim(&candidate)) {
+                // Keep the minted fresh UUID if the file smuggles a duplicate.
+                ws.tab_uuid = candidate;
+            }
+        }
     }
 }
 
@@ -895,6 +1076,23 @@ fn restorePanelHeightWeight(panel: Panel, obj: std.json.ObjectMap) void {
     const w = jsonFloat(obj, "height_weight") orelse return;
     const pane = panel.asTerminal() orelse return;
     pane.height_weight = std.math.clamp(w, 0.1, 10.0);
+}
+
+fn restorePaneUuid(panel: Panel, obj: std.json.ObjectMap, force: bool) void {
+    const id = jsonStr(obj, "pane_uuid") orelse return;
+    if (id.len != uuid.len) return;
+    const pane = panel.asTerminal() orelse return;
+    var candidate: [uuid.len]u8 = undefined;
+    @memcpy(candidate[0..], id[0..uuid.len]);
+    if (force) {
+        // Revive from close history: re-adopt the closed pane's own UUID
+        // so the shell re-attaches to its surviving zmx session.
+        uuid.force(&candidate);
+        pane.pane_uuid = candidate;
+        return;
+    }
+    // Keep the minted fresh UUID if the file smuggles a duplicate.
+    if (uuid.claim(&candidate)) pane.pane_uuid = candidate;
 }
 
 fn getTerminalPanelCwd(buf: *[std.fs.max_path_bytes]u8, obj: std.json.ObjectMap) ?[*:0]const u8 {
