@@ -154,6 +154,17 @@ class GhosttyIntegrationTests(GhosttyTestCase):
         self.call("workspace.select", {"workspace_id": workspace})
         self.print_marker("AFTER_CLOSE_42")
 
+    def test_surface_paste_text_preserves_multiline_input(self):
+        self.wait(lambda: self.call("surface.read_screen").get("text"), "shell startup")
+        self.call("surface.send_text", {"text": "cat -v\n"})
+        self.wait(lambda: "cat -v" in self.call("surface.read_screen").get("text", ""),
+                  "cat startup")
+        self.call("surface.paste_text", {"text": "hello\nworld"})
+        self.call("surface.send_key", {"key": "enter"})
+        self.wait(lambda: "hello" in self.call("surface.read_screen").get("text", "")
+                  and "world" in self.call("surface.read_screen").get("text", ""),
+                  "pasted text")
+
     def test_clipboard_write_and_paste(self):
         self.wait(lambda: self.call("surface.read_screen").get("text"), "shell startup")
         # OSC 52 writes the clipboard through Ghostty's length-delimited callback.

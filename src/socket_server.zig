@@ -258,6 +258,7 @@ pub const SocketServer = struct {
         if (eql(method, "surface.split")) return handleSurfaceSplit(params, id, buf);
         if (eql(method, "surface.close")) return handleSurfaceClose(params, id, buf);
         if (eql(method, "surface.send_text")) return handleSurfaceSendText(params, id, buf);
+        if (eql(method, "surface.paste_text")) return handleSurfacePasteText(params, id, buf);
         if (eql(method, "surface.send_key")) return handleSurfaceSendKey(params, id, buf);
         if (eql(method, "surface.trigger_flash")) return handleSurfaceTriggerFlash(params, id, buf);
         if (eql(method, "surface.health")) return handleSurfaceHealth(params, id, buf);
@@ -508,7 +509,7 @@ pub const SocketServer = struct {
             "\"column.move\",\"column.resize\"," ++
             "\"surface.last\"," ++
             "\"surface.list\",\"surface.focus\",\"surface.split\",\"surface.close\"," ++
-            "\"surface.send_text\",\"surface.send_key\",\"surface.trigger_flash\",\"surface.health\"," ++
+            "\"surface.send_text\",\"surface.paste_text\",\"surface.send_key\",\"surface.trigger_flash\",\"surface.health\"," ++
             "\"surface.read_screen\",\"surface.expel\",\"surface.resize_row\",\"surface.reorder\"," ++
             "\"notification.create\",\"notification.list\",\"notification.clear\"," ++
             "\"surface.report_cwd\",\"surface.report_git\",\"surface.clear_git\",\"surface.report_state\"]";
@@ -1109,6 +1110,25 @@ pub const SocketServer = struct {
         }
         nt_buf[out_len] = 0;
         if (out_len > 0) pane.typeText(nt_buf[0..out_len :0]);
+        return writeJsonOk(buf, id, "{}");
+    }
+
+    fn handleSurfacePasteText(params: ?std.json.Value, id: []const u8, buf: []u8) []const u8 {
+        const text = getParamString(params, "text") orelse return writeJsonError(buf, id, "invalid_params", "Missing 'text' parameter");
+
+        const pane = switch (resolvePane(params, id, buf)) {
+            .pane => |p| p,
+            .err => |e| return e,
+        };
+
+        if (pane.surface == null) return writeJsonError(buf, id, "terminal_destroyed", "Terminal has been destroyed");
+
+        if (text.len > 4096) return writeJsonError(buf, id, "text_too_long", "Text exceeds 4096 byte limit");
+        if (std.mem.indexOfScalar(u8, text, 0) != null) {
+            return writeJsonError(buf, id, "invalid_text", "Text contains embedded null byte");
+        }
+
+        pane.pasteText(text);
         return writeJsonOk(buf, id, "{}");
     }
 

@@ -90,6 +90,7 @@ seance ctl list-surfaces [--workspace N]                  # List all panes
 seance ctl split [--direction vertical|horizontal]        # Create new pane (default: vertical = side-by-side)
 seance ctl close-surface ID                               # Close a pane
 seance ctl send "TEXT" [--surface N]                       # Send text input to a pane
+printf '%s' "$TEXT" | seance ctl paste [--surface N]       # Paste multi-line text safely
 seance ctl send-key KEY [--surface N]                      # Send key: enter, ctrl+c, tab, etc.
 seance ctl read-screen [--lines N] [--surface N]          # Read terminal output (default: 50 lines)
 seance ctl --json read-screen [--surface N]               # JSON output with shell_state and cursor info
