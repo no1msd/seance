@@ -469,6 +469,14 @@ pub const Pane = struct {
         };
         _ = c.ghostty_surface_key(s, ev);
     }
+
+    /// Paste `text` through Ghostty's text path. Unlike `typeText`, this
+    /// honors bracketed-paste mode and keeps embedded newlines intact.
+    pub fn pasteText(self: *Pane, text: []const u8) void {
+        const s = self.surface orelse return;
+        if (text.len == 0) return;
+        c.ghostty_surface_text(s, text.ptr, text.len);
+    }
 };
 
 // ── Pane.create() helpers ──────────────────────────────────────────

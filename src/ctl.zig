@@ -126,6 +126,7 @@ fn dispatch(ctx: Ctx, command: []const u8) u8 {
     if (eql(command, "list-surfaces")) return cmdListSurfaces(ctx);
     if (eql(command, "split")) return cmdSplit(ctx);
     if (eql(command, "close-surface")) return cmdCloseSurface(ctx);
+    if (eql(command, "paste")) return cmdPaste(ctx);
     if (eql(command, "send")) return cmdSend(ctx);
     if (eql(command, "send-key")) return cmdSendKey(ctx);
     if (eql(command, "read-screen")) return cmdReadScreen(ctx);
@@ -706,6 +707,42 @@ fn cmdCloseSurface(ctx: Ctx) u8 {
         wout("{}\n");
     } else {
         wfmt("Closed surface {s}\n", .{ctx.rest[0]});
+    }
+    return 0;
+}
+
+fn cmdPaste(ctx: Ctx) u8 {
+    var surface_id: ?u64 = ctx.surface;
+    var ri: usize = 0;
+    while (ri < ctx.rest.len) : (ri += 1) {
+        if (eql(ctx.rest[ri], "--surface") and ri + 1 < ctx.rest.len) {
+            ri += 1;
+            surface_id = parseU64(ctx.rest[ri]);
+        }
+    }
+
+    const input = io.readToEndAlloc(.stdin(), ctx.alloc, 1024 * 1024) catch {
+        werr("seance: failed to read paste text\n");
+        return 1;
+    };
+
+    var offset: usize = 0;
+    while (offset < input.len) {
+        var end = @min(offset + 4096, input.len);
+        if (end < input.len) {
+            while (end > offset and (input[end] & 0xC0) == 0x80) end -= 1;
+            if (end == offset) end = @min(offset + 4096, input.len);
+        }
+        const escaped = jsonEscapeAlloc(ctx.alloc, input[offset..end]);
+        const params = if (surface_id) |sid|
+            std.fmt.allocPrint(ctx.alloc, "{{\"text\":\"{s}\",\"surface_id\":{d}}}", .{ escaped, sid }) catch return 1
+        else
+            std.fmt.allocPrint(ctx.alloc, "{{\"text\":\"{s}\"}}", .{escaped}) catch return 1;
+        _ = apiCall(ctx.alloc, ctx.socket_path, "surface.paste_text", params) catch |e| {
+            printSocketError(e);
+            return 1;
+        };
+        offset = end;
     }
     return 0;
 }
@@ -2195,6 +2232,8 @@ fn printUsage() void {
         \\  close-surface ID        Close a surface
         \\  send TEXT               Send text [--surface N]
         \\                          Max 4096 bytes per call (PTY line limit).
+        \\  paste                   Paste stdin text [--surface N]
+        \\                          Bracketed-paste aware, multi-line safe.
         \\  send-key KEY            Send key, e.g. enter, tab, f7, ctrl+c,
         \\                          shift+tab, alt+b, ctrl+shift+k [--surface N]
         \\  read-screen             Read terminal [--lines N] [--surface N]
